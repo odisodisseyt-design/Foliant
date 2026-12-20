@@ -1,0 +1,6 @@
+{
+  "name": "Фолиант",
+  "description": "Уютная Android-читалка (EPUB, FB2, TXT, Markdown, PDF, ZIP) с темами Бумага/Сепия/OLED, озвучкой TTS, словарём, ИИ-помощником и облачной синхронизацией через Google аккаунт.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

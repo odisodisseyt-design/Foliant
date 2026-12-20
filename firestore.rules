@@ -1,0 +1,232 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalTimestamp(data, key) {
+      return !(key in data) || isValidTimestamp(data[key]);
+    }
+
+    // --- Book Validation ---
+    function isValidBook(data, userId) {
+      return data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+        data.author is string && data.author.size() <= 200 &&
+        data.format in ['EPUB', 'FB2', 'TXT', 'MD', 'PDF'] &&
+        data.language is string && data.language.size() <= 32 &&
+        isOptionalString(data, 'description', 2000) &&
+        data.fileChecksum is string && data.fileChecksum.size() >= 1 && data.fileChecksum.size() <= 128 &&
+        data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 2000000000 &&
+        isOptionalString(data, 'localFileName', 256) &&
+        data.totalChapters is int && data.totalChapters >= 1 && data.totalChapters <= 50000 &&
+        data.totalUnits is int && data.totalUnits >= 1 && data.totalUnits <= 500000 &&
+        data.currentChapterIndex is int && data.currentChapterIndex >= 0 && data.currentChapterIndex < data.totalChapters &&
+        data.currentParagraphIndex is int && data.currentParagraphIndex >= 0 && data.currentParagraphIndex <= 500000 &&
+        data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100 &&
+        data.status in ['UNREAD', 'READING', 'FINISHED'] &&
+        data.favorite is bool &&
+        data.sampleBook is bool &&
+        isOptionalTimestamp(data, 'lastOpenedAt') &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Annotation Validation ---
+    function isValidAnnotation(data, userId) {
+      return data.userId == userId &&
+        data.bookId is string && isValidId(data.bookId) &&
+        data.bookTitle is string && data.bookTitle.size() >= 1 && data.bookTitle.size() <= 300 &&
+        data.bookAuthor is string && data.bookAuthor.size() <= 200 &&
+        data.kind in ['BOOKMARK', 'HIGHLIGHT', 'NOTE'] &&
+        data.chapterIndex is int && data.chapterIndex >= 0 && data.chapterIndex <= 50000 &&
+        data.paragraphIndex is int && data.paragraphIndex >= 0 && data.paragraphIndex <= 500000 &&
+        data.chapterTitle is string && data.chapterTitle.size() <= 200 &&
+        data.quoteText is string && data.quoteText.size() >= 1 && data.quoteText.size() <= 4000 &&
+        isOptionalString(data, 'noteText', 2000) &&
+        data.colorKey in ['AMBER', 'SAGE', 'ROSE', 'SKY'] &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Vocabulary Entry Validation ---
+    function isValidVocabularyEntry(data, userId) {
+      return data.userId == userId &&
+        data.word is string && data.word.size() >= 1 && data.word.size() <= 200 &&
+        data.translation is string && data.translation.size() <= 1000 &&
+        data.definition is string && data.definition.size() <= 3000 &&
+        isOptionalString(data, 'synonyms', 500) &&
+        data.contextSentence is string && data.contextSentence.size() <= 2000 &&
+        data.sourceLang is string && data.sourceLang.size() <= 64 &&
+        data.targetLang is string && data.targetLang.size() <= 64 &&
+        isOptionalString(data, 'bookId', 128) &&
+        isOptionalString(data, 'bookTitle', 300) &&
+        data.mastered is bool &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Reader Settings Validation ---
+    function isValidReaderSettings(data, userId) {
+      return data.userId == userId &&
+        data.theme in ['PAPER', 'SEPIA', 'NIGHT', 'OLED'] &&
+        data.fontFamily in ['LITERATA', 'LORA', 'MERRIWEATHER', 'INTER'] &&
+        data.fontSizeSp is int && data.fontSizeSp >= 13 && data.fontSizeSp <= 30 &&
+        data.lineHeightMultiplier is number && data.lineHeightMultiplier >= 1.2 && data.lineHeightMultiplier <= 2.2 &&
+        data.horizontalMarginDp is int && data.horizontalMarginDp >= 8 && data.horizontalMarginDp <= 48 &&
+        data.paragraphSpacingDp is int && data.paragraphSpacingDp >= 4 && data.paragraphSpacingDp <= 32 &&
+        data.justifyText is bool &&
+        data.pageMode in ['PAGED', 'SCROLL'] &&
+        data.ttsSpeed is number && data.ttsSpeed >= 0.5 && data.ttsSpeed <= 2.5 &&
+        data.ttsPitch is number && data.ttsPitch >= 0.7 && data.ttsPitch <= 1.5 &&
+        data.targetLanguage is string && data.targetLanguage.size() >= 2 && data.targetLanguage.size() <= 40 &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    match /users/{userId}/books/{bookId} {
+      allow get: if isOwner(userId) && isValidId(bookId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidId(bookId) &&
+        incoming().keys().hasAll([
+          'userId', 'title', 'author', 'format', 'language', 'fileChecksum',
+          'fileSizeBytes', 'totalChapters', 'totalUnits', 'currentChapterIndex',
+          'currentParagraphIndex', 'progressPercent', 'status', 'favorite',
+          'sampleBook', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'title', 'author', 'format', 'language', 'description',
+          'fileChecksum', 'fileSizeBytes', 'localFileName', 'totalChapters',
+          'totalUnits', 'currentChapterIndex', 'currentParagraphIndex',
+          'progressPercent', 'status', 'favorite', 'sampleBook',
+          'lastOpenedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidBook(incoming(), userId);
+
+      allow update: if isOwner(userId) && isValidId(bookId) &&
+        isValidBook(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().sampleBook == existing().sampleBook &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'author', 'language', 'description', 'localFileName',
+          'totalChapters', 'totalUnits', 'currentChapterIndex',
+          'currentParagraphIndex', 'progressPercent', 'status', 'favorite',
+          'lastOpenedAt', 'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId) && isValidId(bookId);
+    }
+
+    match /users/{userId}/annotations/{annotationId} {
+      allow get: if isOwner(userId) && isValidId(annotationId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidId(annotationId) &&
+        incoming().keys().hasAll([
+          'userId', 'bookId', 'bookTitle', 'bookAuthor', 'kind',
+          'chapterIndex', 'paragraphIndex', 'chapterTitle', 'quoteText',
+          'colorKey', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'bookId', 'bookTitle', 'bookAuthor', 'kind',
+          'chapterIndex', 'paragraphIndex', 'chapterTitle', 'quoteText',
+          'noteText', 'colorKey', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidAnnotation(incoming(), userId);
+
+      allow update: if isOwner(userId) && isValidId(annotationId) &&
+        isValidAnnotation(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().bookId == existing().bookId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'noteText', 'colorKey', 'quoteText', 'kind', 'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId) && isValidId(annotationId);
+    }
+
+    match /users/{userId}/vocabulary/{entryId} {
+      allow get: if isOwner(userId) && isValidId(entryId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidId(entryId) &&
+        incoming().keys().hasAll([
+          'userId', 'word', 'translation', 'definition', 'contextSentence',
+          'sourceLang', 'targetLang', 'mastered', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'word', 'translation', 'definition', 'synonyms',
+          'contextSentence', 'sourceLang', 'targetLang', 'bookId', 'bookTitle',
+          'mastered', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidVocabularyEntry(incoming(), userId);
+
+      allow update: if isOwner(userId) && isValidId(entryId) &&
+        isValidVocabularyEntry(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'translation', 'definition', 'synonyms', 'mastered', 'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId) && isValidId(entryId);
+    }
+
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isOwner(userId) && settingId == 'reader';
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) && settingId == 'reader' &&
+        incoming().keys().hasAll([
+          'userId', 'theme', 'fontFamily', 'fontSizeSp', 'lineHeightMultiplier',
+          'horizontalMarginDp', 'paragraphSpacingDp', 'justifyText', 'pageMode',
+          'ttsSpeed', 'ttsPitch', 'targetLanguage', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'theme', 'fontFamily', 'fontSizeSp', 'lineHeightMultiplier',
+          'horizontalMarginDp', 'paragraphSpacingDp', 'justifyText', 'pageMode',
+          'ttsSpeed', 'ttsPitch', 'targetLanguage', 'updatedAt'
+        ]) &&
+        isValidReaderSettings(incoming(), userId);
+
+      allow update: if isOwner(userId) && settingId == 'reader' &&
+        isValidReaderSettings(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'theme', 'fontFamily', 'fontSizeSp', 'lineHeightMultiplier',
+          'horizontalMarginDp', 'paragraphSpacingDp', 'justifyText', 'pageMode',
+          'ttsSpeed', 'ttsPitch', 'targetLanguage', 'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId) && settingId == 'reader';
+    }
+  }
+}
