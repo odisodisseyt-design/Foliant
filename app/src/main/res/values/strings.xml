@@ -1,5 +1,3 @@
 <resources>
     <string name="app_name">Фолиант</string>
-    <!-- Placeholder: replaced by google-services plugin when google-services.json is present -->
-    <string name="default_web_client_id" translatable="false">MISSING_GOOGLE_SERVICES</string>
 </resources>

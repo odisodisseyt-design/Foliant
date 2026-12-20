@@ -1,10 +1,6 @@
 package com.example.data
 
 import androidx.annotation.Keep
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
 
 enum class BookFormat(val label: String) {
     EPUB("EPUB"),
@@ -88,9 +84,8 @@ enum class PageMode(val label: String) {
 }
 
 @Keep
-@IgnoreExtraProperties
 data class BookRecord(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val title: String = "",
     val author: String = "",
@@ -108,18 +103,17 @@ data class BookRecord(
     val status: String = BookStatus.UNREAD.name,
     val favorite: Boolean = false,
     val sampleBook: Boolean = false,
-    @ServerTimestamp val lastOpenedAt: Timestamp? = null,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val lastOpenedAt: Long? = null,
+    val createdAt: Long? = null,
+    val updatedAt: Long? = null
 ) {
     val bookFormat: BookFormat get() = BookFormat.fromRaw(format)
     val bookStatus: BookStatus get() = BookStatus.fromRaw(status)
 }
 
 @Keep
-@IgnoreExtraProperties
 data class AnnotationRecord(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val bookId: String = "",
     val bookTitle: String = "",
@@ -131,17 +125,16 @@ data class AnnotationRecord(
     val quoteText: String = "",
     val noteText: String? = null,
     val colorKey: String = HighlightColor.AMBER.name,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Long? = null,
+    val updatedAt: Long? = null
 ) {
     val annotationKind: AnnotationKind get() = AnnotationKind.fromRaw(kind)
     val highlightColor: HighlightColor get() = HighlightColor.fromRaw(colorKey)
 }
 
 @Keep
-@IgnoreExtraProperties
 data class VocabularyRecord(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val word: String = "",
     val translation: String = "",
@@ -153,12 +146,11 @@ data class VocabularyRecord(
     val bookId: String? = null,
     val bookTitle: String? = null,
     val mastered: Boolean = false,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Long? = null,
+    val updatedAt: Long? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class ReaderSettings(
     val userId: String = "",
     val theme: String = ReaderTheme.PAPER.name,
@@ -172,7 +164,7 @@ data class ReaderSettings(
     val ttsSpeed: Double = 1.0,
     val ttsPitch: Double = 1.0,
     val targetLanguage: String = "Русский",
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val updatedAt: Long? = null
 ) {
     val readerTheme: ReaderTheme get() = ReaderTheme.fromRaw(theme)
     val readerFont: ReaderFont get() = ReaderFont.fromRaw(fontFamily)

@@ -16,7 +16,6 @@ import com.example.data.VocabularyRecord
 import com.example.data.ZipBookCandidate
 import com.example.engine.BookStorage
 import com.example.ui.state.UiState
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -58,42 +57,30 @@ class MainViewModel(
     val booksState: StateFlow<UiState<List<BookRecord>>> = repository.observeBooks(uid)
         .map<List<BookRecord>, UiState<List<BookRecord>>> { UiState.Success(it) }
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
-            emit(UiState.Error((fsErr ?: error).localizedMessage ?: "Не удалось загрузить библиотеку."))
+            if (error is CancellationException) throw error
+            emit(UiState.Error(error.localizedMessage ?: "Не удалось загрузить библиотеку."))
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val annotationsState: StateFlow<UiState<List<AnnotationRecord>>> = repository.observeAnnotations(uid)
         .map<List<AnnotationRecord>, UiState<List<AnnotationRecord>>> { UiState.Success(it) }
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
-            emit(UiState.Error((fsErr ?: error).localizedMessage ?: "Не удалось загрузить цитаты."))
+            if (error is CancellationException) throw error
+            emit(UiState.Error(error.localizedMessage ?: "Не удалось загрузить цитаты."))
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val vocabularyState: StateFlow<UiState<List<VocabularyRecord>>> = repository.observeVocabulary(uid)
         .map<List<VocabularyRecord>, UiState<List<VocabularyRecord>>> { UiState.Success(it) }
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
-            emit(UiState.Error((fsErr ?: error).localizedMessage ?: "Не удалось загрузить словарь."))
+            if (error is CancellationException) throw error
+            emit(UiState.Error(error.localizedMessage ?: "Не удалось загрузить словарь."))
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val settingsState: StateFlow<ReaderSettings> = repository.observeReaderSettings(uid)
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
+            if (error is CancellationException) throw error
             emit(ReaderSettings(userId = uid))
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), ReaderSettings(userId = uid))
@@ -195,7 +182,7 @@ class MainViewModel(
                                     )
                                 }
                             }.onFailure { err ->
-                                _toastMessage.value = err.localizedMessage ?: "Не удалось сохранить книгу в облако."
+                                _toastMessage.value = err.localizedMessage ?: "Не удалось сохранить книгу."
                             }
                         }
                         is BookStorage.ImportUriResult.NeedsZipSelection -> {

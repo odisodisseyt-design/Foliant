@@ -3,11 +3,8 @@ package com.example.data
 import kotlinx.coroutines.flow.Flow
 
 /**
- * Single data-access contract used by the ViewModels.
- *
- * Implemented by [FoliantRepository] (Firebase Firestore, used when google-services.json is
- * present) and by [LocalFoliantRepository] (on-device JSON storage, used when the app is
- * built without Firebase configuration so it still launches and works offline).
+ * Data-access contract used by ViewModels, implemented by [LocalFoliantRepository]
+ * using on-device JSON storage inside the app's private directory.
  */
 interface FoliantDataSource {
 

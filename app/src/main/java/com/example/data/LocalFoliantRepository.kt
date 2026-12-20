@@ -2,7 +2,6 @@ package com.example.data
 
 import android.content.Context
 import android.util.Log
-import com.google.firebase.Timestamp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,7 +12,6 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.util.Date
 import java.util.UUID
 
 private const val TAG = "LocalFoliantRepo"
@@ -21,10 +19,8 @@ private const val STORE_FILE_NAME = "foliant_local_store.json"
 const val LOCAL_USER_ID = "local-user"
 
 /**
- * On-device replacement for [FoliantRepository] used when the build has no Firebase
- * configuration (google-services.json). Keeps books metadata, annotations, vocabulary and
- * reader settings in a JSON file inside the app's private storage so the app launches and is
- * fully usable offline; cloud sync / Google Sign-In / AI stay unavailable.
+ * On-device JSON repository storing book metadata, annotations, vocabulary, and reader settings
+ * inside the app's private storage directory.
  */
 class LocalFoliantRepository(context: Context) : FoliantDataSource {
 
@@ -44,17 +40,17 @@ class LocalFoliantRepository(context: Context) : FoliantDataSource {
 
     override fun observeBooks(uid: String): Flow<List<BookRecord>> =
         _books.map { list ->
-            list.sortedByDescending { it.updatedAt?.seconds ?: 0L }
+            list.sortedByDescending { it.updatedAt ?: 0L }
         }
 
     override fun observeAnnotations(uid: String): Flow<List<AnnotationRecord>> =
         _annotations.map { list ->
-            list.sortedByDescending { it.createdAt?.seconds ?: 0L }
+            list.sortedByDescending { it.createdAt ?: 0L }
         }
 
     override fun observeVocabulary(uid: String): Flow<List<VocabularyRecord>> =
         _vocabulary.map { list ->
-            list.sortedByDescending { it.createdAt?.seconds ?: 0L }
+            list.sortedByDescending { it.createdAt ?: 0L }
         }
 
     override fun observeReaderSettings(uid: String): Flow<ReaderSettings> = _settings
@@ -300,7 +296,7 @@ class LocalFoliantRepository(context: Context) : FoliantDataSource {
     private fun generateId(prefix: String): String =
         "${prefix}_${UUID.randomUUID().toString().replace("-", "").take(16)}"
 
-    private fun nowTimestamp(): Timestamp = Timestamp(Date())
+    private fun nowTimestamp(): Long = System.currentTimeMillis()
 
     private fun persistLocked() {
         try {
@@ -342,15 +338,15 @@ class LocalFoliantRepository(context: Context) : FoliantDataSource {
         }
     }
 
-    private fun JSONObject.putTimestamp(key: String, value: Timestamp?): JSONObject {
-        if (value != null) put(key, value.toDate().time) else put(key, JSONObject.NULL)
+    private fun JSONObject.putTimestamp(key: String, value: Long?): JSONObject {
+        if (value != null) put(key, value) else put(key, JSONObject.NULL)
         return this
     }
 
-    private fun JSONObject.optTimestamp(key: String): Timestamp? {
+    private fun JSONObject.optTimestamp(key: String): Long? {
         if (!has(key) || isNull(key)) return null
         val millis = optLong(key, 0L)
-        return if (millis > 0L) Timestamp(Date(millis)) else null
+        return if (millis > 0L) millis else null
     }
 
     private fun JSONObject.optNullableString(key: String): String? {

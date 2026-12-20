@@ -38,31 +38,25 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.core.signOutUser
 import com.example.data.AiAssistantRepository
 import com.example.data.BookRecord
 import com.example.data.FoliantDataSource
-import com.example.data.FoliantRepository
+import com.example.data.GeminiSettingsStore
 import com.example.data.LOCAL_USER_ID
 import com.example.data.LocalFoliantRepository
-import com.example.data.ReaderTheme
 import com.example.engine.BookStorage
 import com.example.engine.TtsController
-import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.ProfileScreen
 import com.example.ui.screens.QuotesScreen
@@ -72,10 +66,6 @@ import com.example.ui.state.UiState
 import com.example.ui.theme.FoliantTheme
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.ReaderViewModel
-import com.google.firebase.Firebase
-import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
 
 enum class HomeTab(
     val label: String,
@@ -90,64 +80,14 @@ enum class HomeTab(
 
 @Composable
 fun FoliantAppRoot() {
-    val appContext = LocalContext.current.applicationContext
-    // Without google-services.json Firebase cannot initialise, so run in on-device mode
-    // instead of crashing on the first Firebase.auth access.
-    val firebaseConfigured = remember(appContext) { FirebaseApp.getApps(appContext).isNotEmpty() }
+    val context = LocalContext.current.applicationContext
+    val uid = LOCAL_USER_ID
 
-    if (!firebaseConfigured) {
-        AuthenticatedFoliantApp(
-            uid = LOCAL_USER_ID,
-            onSignedOut = {},
-            localMode = true
-        )
-        return
-    }
-
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
-        }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
-    }
-
-    if (currentUser == null) {
-        FoliantTheme(readerTheme = ReaderTheme.PAPER) {
-            AuthScreen(
-                onAuthSuccess = { currentUser = Firebase.auth.currentUser }
-            )
-        }
-    } else {
-        val uid = currentUser!!.uid
-        key(uid) {
-            AuthenticatedFoliantApp(
-                uid = uid,
-                onSignedOut = { currentUser = null }
-            )
-        }
-    }
-}
-
-@Composable
-private fun AuthenticatedFoliantApp(
-    uid: String,
-    onSignedOut: () -> Unit,
-    localMode: Boolean = false
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-
-    val repository: FoliantDataSource = remember(context, localMode) {
-        if (localMode) LocalFoliantRepository(context.applicationContext)
-        else FoliantRepository(context.applicationContext)
-    }
-    val aiRepository = remember { AiAssistantRepository() }
-    val bookStorage = remember(context) { BookStorage(context.applicationContext) }
-    val ttsController = remember(context) { TtsController(context.applicationContext) }
+    val repository: FoliantDataSource = remember(context) { LocalFoliantRepository(context) }
+    val geminiSettingsStore = remember(context) { GeminiSettingsStore(context) }
+    val aiRepository = remember(geminiSettingsStore) { AiAssistantRepository(geminiSettingsStore) }
+    val bookStorage = remember(context) { BookStorage(context) }
+    val ttsController = remember(context) { TtsController(context) }
 
     DisposableEffect(ttsController) {
         onDispose { ttsController.release() }
@@ -256,16 +196,8 @@ private fun AuthenticatedFoliantApp(
                                     HomeTabContent(
                                         activeTab = activeTab,
                                         mainViewModel = mainViewModel,
-                                        onOpenBook = { openedBook = it },
-                                        localMode = localMode,
-                                        onSignOut = {
-                                            signOutUser(
-                                                credentialManager = credentialManager,
-                                                scope = scope,
-                                                onBeforeSignOut = { ttsController.stop(hideBar = true) },
-                                                onSignOutComplete = onSignedOut
-                                            )
-                                        }
+                                        geminiSettingsStore = geminiSettingsStore,
+                                        onOpenBook = { openedBook = it }
                                     )
                                 }
                             }
@@ -306,16 +238,8 @@ private fun AuthenticatedFoliantApp(
                                 HomeTabContent(
                                     activeTab = activeTab,
                                     mainViewModel = mainViewModel,
-                                    onOpenBook = { openedBook = it },
-                                    localMode = localMode,
-                                    onSignOut = {
-                                        signOutUser(
-                                            credentialManager = credentialManager,
-                                            scope = scope,
-                                            onBeforeSignOut = { ttsController.stop(hideBar = true) },
-                                            onSignOutComplete = onSignedOut
-                                        )
-                                    }
+                                    geminiSettingsStore = geminiSettingsStore,
+                                    onOpenBook = { openedBook = it }
                                 )
                             }
                         }
@@ -330,9 +254,8 @@ private fun AuthenticatedFoliantApp(
 private fun HomeTabContent(
     activeTab: HomeTab,
     mainViewModel: MainViewModel,
-    onOpenBook: (BookRecord) -> Unit,
-    localMode: Boolean,
-    onSignOut: () -> Unit
+    geminiSettingsStore: GeminiSettingsStore,
+    onOpenBook: (BookRecord) -> Unit
 ) {
     when (activeTab) {
         HomeTab.LIBRARY -> LibraryScreen(
@@ -353,8 +276,7 @@ private fun HomeTabContent(
         )
         HomeTab.PROFILE -> ProfileScreen(
             viewModel = mainViewModel,
-            onSignOut = onSignOut,
-            localMode = localMode
+            geminiSettingsStore = geminiSettingsStore
         )
     }
 }

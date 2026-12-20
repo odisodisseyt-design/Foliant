@@ -165,7 +165,7 @@ fun QuotesScreen(
                             )
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                text = "Выделяйте любимые фразы маркером, добавляйте заметки или ставьте закладки во время чтения — всё синхронизируется с облаком.",
+                                text = "Выделяйте любимые фразы маркером, добавляйте заметки или ставьте закладки во время чтения — всё хранится локально на вашем устройстве.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center

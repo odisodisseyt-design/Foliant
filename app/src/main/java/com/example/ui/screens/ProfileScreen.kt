@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,29 +22,45 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CleaningServices
-import androidx.compose.material.icons.rounded.CloudDone
-import androidx.compose.material.icons.rounded.CloudOff
-import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.GeminiSettingsStore
 import com.example.data.ReaderFont
 import com.example.data.ReaderTheme
 import com.example.ui.theme.LiterataFontFamily
@@ -52,21 +70,32 @@ import com.example.ui.theme.PaperBg
 import com.example.ui.theme.SepiaBg
 import com.example.ui.theme.toFontFamily
 import com.example.ui.viewmodel.MainViewModel
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
 
 private val TRANSLATION_LANGS = listOf("Русский", "English", "Deutsch", "Français", "Español")
 
 @Composable
 fun ProfileScreen(
     viewModel: MainViewModel,
-    onSignOut: () -> Unit,
-    localMode: Boolean = false,
+    geminiSettingsStore: GeminiSettingsStore,
     modifier: Modifier = Modifier
 ) {
     val settings by viewModel.settingsState.collectAsState()
     val storageBytes by viewModel.localStorageBytes.collectAsState()
-    val user = if (localMode) null else runCatching { Firebase.auth.currentUser }.getOrNull()
+    val geminiConfig by geminiSettingsStore.config.collectAsState()
+
+    var apiKeyDraft by remember { mutableStateOf(geminiConfig.apiKey) }
+    var showApiKey by remember { mutableStateOf(false) }
+    var modelsExpanded by remember { mutableStateOf(false) }
+    var primaryModelDraft by remember { mutableStateOf(geminiConfig.primaryModel) }
+    var fallbackModelDraft by remember { mutableStateOf(geminiConfig.fallbackModel) }
+
+    LaunchedEffect(geminiConfig.apiKey) {
+        apiKeyDraft = geminiConfig.apiKey
+    }
+    LaunchedEffect(geminiConfig.primaryModel, geminiConfig.fallbackModel) {
+        primaryModelDraft = geminiConfig.primaryModel
+        fallbackModelDraft = geminiConfig.fallbackModel
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(
@@ -85,7 +114,7 @@ fun ProfileScreen(
                 fontWeight = FontWeight.Medium
             )
 
-            // Account card
+            // Local storage status card
             Surface(
                 shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -102,7 +131,7 @@ fun ProfileScreen(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                Icons.Rounded.Person,
+                                Icons.Rounded.PhoneAndroid,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(28.dp)
@@ -112,33 +141,243 @@ fun ProfileScreen(
                     Spacer(Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = user?.displayName?.ifBlank { "Читатель" }
-                                ?: if (localMode) "Локальный режим" else "Читатель",
+                            text = "Локальный режим",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = if (localMode) "Данные хранятся только на этом устройстве"
-                            else user?.email.orEmpty(),
+                            text = "Данные хранятся только на этом устройстве",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(Modifier.height(4.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Книги, прогресс, цитаты и словарь не отправляются в облако",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Gemini API key & models card
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "ИИ-помощник (Gemini API)",
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (geminiConfig.isConfigured) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Rounded.CheckCircle,
+                                    contentDescription = "Ключ сохранён",
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "Активен",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "Не задан",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Ключ хранится только на этом устройстве и используется только для запросов к Gemini",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(12.dp))
+
+                    OutlinedTextField(
+                        value = apiKeyDraft,
+                        onValueChange = { apiKeyDraft = it },
+                        label = { Text("Ключ Gemini API") },
+                        placeholder = { Text("AIza...") },
+                        leadingIcon = {
                             Icon(
-                                imageVector = if (localMode) Icons.Rounded.CloudOff else Icons.Rounded.CloudDone,
+                                Icons.Rounded.Key,
                                 contentDescription = null,
-                                tint = if (localMode) MaterialTheme.colorScheme.onSurfaceVariant
-                                else MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(20.dp)
+                            )
+                        },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showApiKey = !showApiKey },
+                                modifier = Modifier.testTag("toggle_gemini_key_visibility")
+                            ) {
+                                Icon(
+                                    imageVector = if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showApiKey) "Скрыть ключ" else "Показать ключ"
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gemini_api_key_input")
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val trimmed = apiKeyDraft.trim()
+                                if (trimmed.isEmpty()) {
+                                    viewModel.showToast("Введите Gemini API ключ.")
+                                } else {
+                                    geminiSettingsStore.saveApiKey(trimmed)
+                                    showApiKey = false
+                                    viewModel.showToast("Ключ Gemini API сохранён.")
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("save_gemini_key_button")
+                        ) {
+                            Text("Сохранить")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                geminiSettingsStore.clearApiKey()
+                                apiKeyDraft = ""
+                                showApiKey = false
+                                viewModel.showToast("Ключ Gemini API удалён.")
+                            },
+                            enabled = geminiConfig.isConfigured || apiKeyDraft.isNotBlank(),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("delete_gemini_key_button")
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(6.dp))
+                            Text("Удалить")
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { modelsExpanded = !modelsExpanded }
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (localMode) "Без облачной синхронизации"
-                                else "Синхронизация активна",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (localMode) MaterialTheme.colorScheme.onSurfaceVariant
-                                else MaterialTheme.colorScheme.secondary
+                                text = "Модели Gemini",
+                                style = MaterialTheme.typography.labelLarge
                             )
+                            Text(
+                                text = "${geminiConfig.primaryModel} · запасная: ${geminiConfig.fallbackModel}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = if (modelsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (modelsExpanded) "Скрыть настройки моделей" else "Показать настройки моделей",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    AnimatedVisibility(visible = modelsExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = primaryModelDraft,
+                                onValueChange = { primaryModelDraft = it },
+                                label = { Text("Основная модель") },
+                                placeholder = { Text(GeminiSettingsStore.DEFAULT_PRIMARY_MODEL) },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("gemini_primary_model_input")
+                            )
+                            OutlinedTextField(
+                                value = fallbackModelDraft,
+                                onValueChange = { fallbackModelDraft = it },
+                                label = { Text("Запасная модель") },
+                                placeholder = { Text(GeminiSettingsStore.DEFAULT_FALLBACK_MODEL) },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("gemini_fallback_model_input")
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        geminiSettingsStore.saveModels(primaryModelDraft, fallbackModelDraft)
+                                        viewModel.showToast("Модели Gemini сохранены.")
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("save_gemini_models_button")
+                                ) {
+                                    Text("Сохранить модели")
+                                }
+                                TextButton(
+                                    onClick = {
+                                        geminiSettingsStore.resetModelsToDefault()
+                                        viewModel.showToast("Модели сброшены по умолчанию.")
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("reset_gemini_models_button")
+                                ) {
+                                    Text("Сбросить")
+                                }
+                            }
                         }
                     }
                 }
@@ -305,37 +544,15 @@ fun ProfileScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    OutlinedButton(onClick = { viewModel.clearTempCache() }) {
+                    OutlinedButton(
+                        onClick = { viewModel.clearTempCache() },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
                         Icon(Icons.Rounded.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Кэш")
                     }
                 }
-            }
-
-            // Sign out button (only when signed in with a cloud account)
-            if (!localMode) {
-                OutlinedButton(
-                    onClick = onSignOut,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .testTag("sign_out_button")
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Выйти из аккаунта")
-                }
-            } else {
-                Text(
-                    text = "Приложение собрано без google-services.json, поэтому вход через Google, " +
-                        "облачная синхронизация и ИИ-помощник недоступны. Книги, закладки, цитаты, " +
-                        "словарь и настройки чтения сохраняются локально.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
 
             Spacer(Modifier.height(16.dp))

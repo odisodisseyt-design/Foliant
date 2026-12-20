@@ -59,7 +59,7 @@ jobs:
             echo "APK_PATH=release-out/foliant-release.apk" >> "$GITHUB_ENV"
             echo "BUILD_KIND=release" >> "$GITHUB_ENV"
           else
-            echo "Building debug-signed APK (uses project keystore for Google Sign-In)..."
+            echo "Building debug-signed APK (uses stable project keystore for seamless updates)..."
             if [ -f debug.keystore.base64 ]; then
               tr -d ' \t\r\n' < debug.keystore.base64 | base64 --decode > debug.keystore
             else

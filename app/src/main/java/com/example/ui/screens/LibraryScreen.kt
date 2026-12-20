@@ -172,7 +172,7 @@ fun LibraryScreen(
                 }
                 .let { seq ->
                     when (selectedSort) {
-                        LibrarySort.RECENT -> seq.sortedByDescending { it.lastOpenedAt?.seconds ?: it.updatedAt?.seconds ?: 0L }
+                        LibrarySort.RECENT -> seq.sortedByDescending { it.lastOpenedAt ?: it.updatedAt ?: 0L }
                         LibrarySort.TITLE -> seq.sortedBy { it.title.lowercase() }
                         LibrarySort.AUTHOR -> seq.sortedBy { it.author.lowercase() }
                         LibrarySort.PROGRESS -> seq.sortedByDescending { it.progressPercent }
