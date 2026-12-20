@@ -21,7 +21,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
-class FoliantRepository(private val db: FirebaseFirestore) {
+class FoliantRepository(private val db: FirebaseFirestore) : FoliantDataSource {
 
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
@@ -52,7 +52,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
 
     // --- Real-time streams ---
 
-    fun observeBooks(uid: String): Flow<List<BookRecord>> = flow {
+    override fun observeBooks(uid: String): Flow<List<BookRecord>> = flow {
         if (uid.isBlank()) {
             emit(emptyList())
             return@flow
@@ -81,7 +81,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         )
     }
 
-    fun observeAnnotations(uid: String): Flow<List<AnnotationRecord>> = flow {
+    override fun observeAnnotations(uid: String): Flow<List<AnnotationRecord>> = flow {
         if (uid.isBlank()) {
             emit(emptyList())
             return@flow
@@ -110,7 +110,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         )
     }
 
-    fun observeVocabulary(uid: String): Flow<List<VocabularyRecord>> = flow {
+    override fun observeVocabulary(uid: String): Flow<List<VocabularyRecord>> = flow {
         if (uid.isBlank()) {
             emit(emptyList())
             return@flow
@@ -139,7 +139,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         )
     }
 
-    fun observeReaderSettings(uid: String): Flow<ReaderSettings> = flow {
+    override fun observeReaderSettings(uid: String): Flow<ReaderSettings> = flow {
         if (uid.isBlank()) {
             emit(ReaderSettings())
             return@flow
@@ -169,7 +169,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
 
     // --- Book mutations ---
 
-    suspend fun createBook(
+    override suspend fun createBook(
         title: String,
         author: String,
         format: BookFormat,
@@ -180,7 +180,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         localFileName: String?,
         totalChapters: Int,
         totalUnits: Int,
-        sampleBook: Boolean = false
+        sampleBook: Boolean
     ): Result<String> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/books"
         return try {
@@ -230,7 +230,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun updateReadingProgress(
+    override suspend fun updateReadingProgress(
         bookId: String,
         chapterIndex: Int,
         paragraphIndex: Int,
@@ -263,7 +263,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun toggleBookFavorite(bookId: String, favorite: Boolean): Result<Unit> {
+    override suspend fun toggleBookFavorite(bookId: String, favorite: Boolean): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/books/$bookId"
         return try {
             val uid = requireUserId()
@@ -284,7 +284,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun updateBookLocalFile(
+    override suspend fun updateBookLocalFile(
         bookId: String,
         localFileName: String,
         totalChapters: Int,
@@ -312,7 +312,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun deleteBook(bookId: String): Result<Unit> {
+    override suspend fun deleteBook(bookId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/books/$bookId"
         return try {
             val uid = requireUserId()
@@ -330,7 +330,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
 
     // --- Annotation mutations ---
 
-    suspend fun addAnnotation(
+    override suspend fun addAnnotation(
         bookId: String,
         bookTitle: String,
         bookAuthor: String,
@@ -378,7 +378,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun updateAnnotationNote(
+    override suspend fun updateAnnotationNote(
         annotationId: String,
         noteText: String,
         color: HighlightColor,
@@ -406,7 +406,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun deleteAnnotation(annotationId: String): Result<Unit> {
+    override suspend fun deleteAnnotation(annotationId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/annotations/$annotationId"
         return try {
             val uid = requireUserId()
@@ -424,7 +424,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
 
     // --- Vocabulary mutations ---
 
-    suspend fun addVocabularyEntry(
+    override suspend fun addVocabularyEntry(
         word: String,
         translation: String,
         definition: String,
@@ -473,7 +473,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun toggleVocabularyMastered(entryId: String, mastered: Boolean): Result<Unit> {
+    override suspend fun toggleVocabularyMastered(entryId: String, mastered: Boolean): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/vocabulary/$entryId"
         return try {
             val uid = requireUserId()
@@ -494,7 +494,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun deleteVocabularyEntry(entryId: String): Result<Unit> {
+    override suspend fun deleteVocabularyEntry(entryId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/vocabulary/$entryId"
         return try {
             val uid = requireUserId()
@@ -512,7 +512,7 @@ class FoliantRepository(private val db: FirebaseFirestore) {
 
     // --- Reader settings ---
 
-    suspend fun saveReaderSettings(settings: ReaderSettings): Result<Unit> {
+    override suspend fun saveReaderSettings(settings: ReaderSettings): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/settings/reader"
         return try {
             val uid = requireUserId()

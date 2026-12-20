@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.ButtonDefaults
@@ -60,11 +61,12 @@ private val TRANSLATION_LANGS = listOf("Русский", "English", "Deutsch", "
 fun ProfileScreen(
     viewModel: MainViewModel,
     onSignOut: () -> Unit,
+    localMode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val settings by viewModel.settingsState.collectAsState()
     val storageBytes by viewModel.localStorageBytes.collectAsState()
-    val user = Firebase.auth.currentUser
+    val user = if (localMode) null else runCatching { Firebase.auth.currentUser }.getOrNull()
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(
@@ -110,27 +112,32 @@ fun ProfileScreen(
                     Spacer(Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = user?.displayName?.ifBlank { "Читатель" } ?: "Читатель",
+                            text = user?.displayName?.ifBlank { "Читатель" }
+                                ?: if (localMode) "Локальный режим" else "Читатель",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = user?.email.orEmpty(),
+                            text = if (localMode) "Данные хранятся только на этом устройстве"
+                            else user?.email.orEmpty(),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(Modifier.height(4.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                Icons.Rounded.CloudDone,
+                                imageVector = if (localMode) Icons.Rounded.CloudOff else Icons.Rounded.CloudDone,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary,
+                                tint = if (localMode) MaterialTheme.colorScheme.onSurfaceVariant
+                                else MaterialTheme.colorScheme.secondary,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "Синхронизация активна",
+                                text = if (localMode) "Без облачной синхронизации"
+                                else "Синхронизация активна",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary
+                                color = if (localMode) MaterialTheme.colorScheme.onSurfaceVariant
+                                else MaterialTheme.colorScheme.secondary
                             )
                         }
                     }
@@ -306,19 +313,29 @@ fun ProfileScreen(
                 }
             }
 
-            // Sign out button
-            OutlinedButton(
-                onClick = onSignOut,
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .testTag("sign_out_button")
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Выйти из аккаунта")
+            // Sign out button (only when signed in with a cloud account)
+            if (!localMode) {
+                OutlinedButton(
+                    onClick = onSignOut,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("sign_out_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Выйти из аккаунта")
+                }
+            } else {
+                Text(
+                    text = "Приложение собрано без google-services.json, поэтому вход через Google, " +
+                        "облачная синхронизация и ИИ-помощник недоступны. Книги, закладки, цитаты, " +
+                        "словарь и настройки чтения сохраняются локально.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             Spacer(Modifier.height(16.dp))

@@ -8,7 +8,7 @@ import com.example.data.AnnotationKind
 import com.example.data.BookRecord
 import com.example.data.BookStatus
 import com.example.data.ChatMessage
-import com.example.data.FoliantRepository
+import com.example.data.FoliantDataSource
 import com.example.data.HighlightColor
 import com.example.data.ParsedBook
 import com.example.data.ReaderSettings
@@ -38,7 +38,7 @@ private const val TAG = "ReaderViewModel"
 
 class ReaderViewModel(
     private val book: BookRecord,
-    private val repository: FoliantRepository,
+    private val repository: FoliantDataSource,
     private val aiRepository: AiAssistantRepository,
     private val bookStorage: BookStorage,
     val ttsController: TtsController

@@ -9,7 +9,7 @@ import com.example.data.AnnotationRecord
 import com.example.data.BookFormat
 import com.example.data.BookRecord
 import com.example.data.BookStatus
-import com.example.data.FoliantRepository
+import com.example.data.FoliantDataSource
 import com.example.data.HighlightColor
 import com.example.data.ReaderSettings
 import com.example.data.VocabularyRecord
@@ -51,7 +51,7 @@ data class PendingZipImport(
 
 class MainViewModel(
     val uid: String,
-    private val repository: FoliantRepository,
+    private val repository: FoliantDataSource,
     val bookStorage: BookStorage
 ) : ViewModel() {
 

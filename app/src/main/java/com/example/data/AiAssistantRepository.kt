@@ -3,6 +3,7 @@ package com.example.data
 import android.util.Log
 import com.example.ui.state.DictionaryCardResult
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
@@ -42,6 +43,17 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 )
 
 class AiAssistantRepository {
+
+    private fun ensureFirebaseConfigured() {
+        try {
+            FirebaseApp.getInstance()
+        } catch (e: IllegalStateException) {
+            throw IllegalStateException(
+                "ИИ-помощник недоступен: сборка без google-services.json (локальный режим).",
+                e
+            )
+        }
+    }
 
     private val readerSystemInstruction = content {
         text(
@@ -147,6 +159,7 @@ class AiAssistantRepository {
      * Streams AI response text for chapter summaries, term breakdowns, or freeform reader Q&A.
      */
     fun streamPrompt(prompt: String): Flow<String> = flow {
+        ensureFirebaseConfigured()
         val result = runWithFallback(primaryTextModel, fallbackTextModel) { model ->
             val accumulated = StringBuilder()
             model.generateContentStream(prompt).collect { chunk ->
@@ -171,6 +184,7 @@ class AiAssistantRepository {
         bookContext: String,
         userMessage: String
     ): Flow<String> = flow {
+        ensureFirebaseConfigured()
         val sdkHistory: MutableList<Content> = mutableListOf(
             content("user") { text("Контекст текущей книги для твоих ответов:\n$bookContext") },
             content("model") { text("Понял контекст книги. Отвечу без спойлеров к будущим главам.") }
@@ -206,6 +220,7 @@ class AiAssistantRepository {
         bookTitle: String,
         targetLanguage: String
     ): DictionaryCardResult {
+        ensureFirebaseConfigured()
         val prompt = """
             Проанализируй слово или фразу из книги «$bookTitle».
             Выбранный фрагмент: "$selectedText"

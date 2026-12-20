@@ -34,10 +34,9 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: |
-            platform-tools
-            platforms;android-37.0
-            build-tools;37.0.0
+          # The action splits `packages` by spaces only (newlines break sdkmanager),
+          # and the app compiles against Android 35 (see app/build.gradle.kts).
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
