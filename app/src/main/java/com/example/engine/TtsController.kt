@@ -1,54 +1,118 @@
 package com.example.engine
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.media.PlaybackParams
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import android.util.Log
+import com.example.data.AiCompanionService
+import com.example.data.BlockKind
+import com.example.data.BookCompanionStore
+import com.example.data.GeminiSettingsStore
+import com.example.data.TtsEngineMode
+import com.example.data.TtsPausePreset
+import com.example.data.TtsVoiceStyle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
+
+private const val TAG = "TtsController"
+
+data class SystemVoiceOption(
+    val name: String,
+    val displayLabel: String,
+    val quality: Int,
+    val isOffline: Boolean
+)
+
+data class TtsParagraphItem(
+    val text: String,
+    val kind: BlockKind = BlockKind.PARAGRAPH
+)
 
 data class TtsUiState(
     val initialized: Boolean = false,
     val speaking: Boolean = false,
+    val buffering: Boolean = false,
     val paused: Boolean = false,
     val visible: Boolean = false,
     val activeParagraphIndex: Int = -1,
     val speed: Float = 1.0f,
     val pitch: Float = 1.0f,
+    val engineMode: TtsEngineMode = TtsEngineMode.SYSTEM_OFFLINE,
+    val geminiVoiceName: String = "Kore",
+    val geminiVoiceStyle: TtsVoiceStyle = TtsVoiceStyle.CALM_NARRATOR,
+    val pausePreset: TtsPausePreset = TtsPausePreset.NATURAL,
+    val expressiveIntonation: Boolean = true,
     val selectedVoiceName: String? = null,
+    val availableSystemVoices: List<SystemVoiceOption> = emptyList(),
     val availableLanguages: List<String> = emptyList(),
     val selectedLanguageTag: String = "ru-RU",
     val sleepTimerMinutes: Int? = null,
     val sleepRemainingSeconds: Int? = null,
     val stopAtChapterEnd: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val neuralFallbackSuggested: Boolean = false
 )
 
-class TtsController(context: Context) : TextToSpeech.OnInitListener {
+class TtsController(
+    context: Context,
+    private val settingsStore: GeminiSettingsStore? = null,
+    private val companionService: AiCompanionService? = null,
+    private val companionStore: BookCompanionStore? = null
+) : TextToSpeech.OnInitListener {
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var tts: TextToSpeech? = null
-    private var paragraphs: List<String> = emptyList()
-    private var currentIndex: Int = 0
+    private var audioTrack: AudioTrack? = null
+    private var neuralJob: Job? = null
+    private var prefetchJob: Deferred<ByteArray?>? = null
+    private var prefetchedKey: String? = null
     private var sleepJob: Job? = null
 
-    private val _state = MutableStateFlow(TtsUiState())
+    private var items: List<TtsParagraphItem> = emptyList()
+    private var currentBookId: String = "default"
+    private var currentIndex: Int = 0
+    private var playbackToken: Long = 0L
+    private var pendingSegments: List<SpeechSegment> = emptyList()
+    private var currentSegmentIndex: Int = 0
+
+    private val _state = MutableStateFlow(
+        settingsStore?.getTtsSettings()?.let { saved ->
+            TtsUiState(
+                engineMode = saved.engineMode,
+                geminiVoiceName = saved.geminiVoiceName,
+                geminiVoiceStyle = saved.geminiVoiceStyle,
+                pausePreset = saved.pausePreset,
+                expressiveIntonation = saved.expressiveIntonation,
+                selectedVoiceName = saved.systemVoiceName
+            )
+        } ?: TtsUiState()
+    )
     val state: StateFlow<TtsUiState> = _state.asStateFlow()
 
     var onParagraphChanged: ((Int) -> Unit)? = null
-    var onChapterFinished: (() -> Boolean)? = null // returns true if next chapter loaded
+    var onChapterFinished: (() -> Boolean)? = null
 
     init {
         runCatching {
@@ -60,21 +124,21 @@ class TtsController(context: Context) : TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         if (status != TextToSpeech.SUCCESS) {
-            _state.update { it.copy(initialized = false, errorMessage = "Движок озвучки не удалось запустить.") }
+            _state.update { it.copy(initialized = false, errorMessage = "Системный движок озвучки не удалось запустить.") }
             return
         }
         val engine = tts ?: return
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
-                scope.launch {
-                    handleUtteranceCompleted()
-                }
+                if (utteranceId == null) return
+                scope.launch { handleSystemUtteranceDone(utteranceId) }
             }
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
+                if (utteranceId == null || !utteranceId.startsWith("seg_${playbackToken}_")) return
                 scope.launch {
-                    _state.update { it.copy(speaking = false, errorMessage = "Ошибка воспроизведения TTS.") }
+                    _state.update { it.copy(speaking = false, buffering = false, errorMessage = "Ошибка воспроизведения системного TTS.") }
                 }
             }
         })
@@ -93,6 +157,11 @@ class TtsController(context: Context) : TextToSpeech.OnInitListener {
             sys.toLanguageTag()
         }
 
+        val voiceOptions = loadVoicesForLanguage(engine, Locale.forLanguageTag(langTag).language)
+        val savedName = _state.value.selectedVoiceName
+        val chosenVoice = voiceOptions.firstOrNull { it.name == savedName } ?: voiceOptions.firstOrNull()
+        chosenVoice?.let { applySystemVoice(engine, it.name) }
+
         engine.setSpeechRate(_state.value.speed)
         engine.setPitch(_state.value.pitch)
 
@@ -101,15 +170,71 @@ class TtsController(context: Context) : TextToSpeech.OnInitListener {
                 initialized = true,
                 availableLanguages = if (langs.isEmpty()) listOf(langTag, "en-US") else langs.take(24),
                 selectedLanguageTag = langTag,
+                availableSystemVoices = voiceOptions,
+                selectedVoiceName = chosenVoice?.name,
                 errorMessage = null
             )
         }
     }
 
-    fun startReading(items: List<String>, startIndex: Int, preferredLanguageCode: String? = null) {
-        if (items.isEmpty()) return
-        paragraphs = items
+    private fun loadVoicesForLanguage(engine: TextToSpeech, langPrefix: String): List<SystemVoiceOption> {
+        return runCatching {
+            val filtered = engine.voices.orEmpty()
+                .filter { it.locale.language.equals(langPrefix, ignoreCase = true) }
+                .sortedWith(
+                    compareByDescending<Voice> { it.quality }
+                        .thenBy { it.isNetworkConnectionRequired }
+                        .thenBy { it.name }
+                )
+            filtered.take(12).mapIndexed { idx, v ->
+                val tag = if (v.isNetworkConnectionRequired) "онлайн" else "офлайн"
+                val qualityBadge = when {
+                    v.quality >= Voice.QUALITY_VERY_HIGH -> "HD"
+                    v.quality >= Voice.QUALITY_HIGH -> "Высокое"
+                    else -> "Станд."
+                }
+                val shortCode = v.name.substringAfterLast("-").take(10).ifBlank { "Голос ${idx + 1}" }
+                SystemVoiceOption(
+                    name = v.name,
+                    displayLabel = "$shortCode • $qualityBadge ($tag)",
+                    quality = v.quality,
+                    isOffline = !v.isNetworkConnectionRequired
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun applySystemVoice(engine: TextToSpeech, voiceName: String) {
+        runCatching {
+            engine.voices?.firstOrNull { it.name == voiceName }?.let { engine.voice = it }
+        }
+    }
+
+    fun startReading(
+        paragraphs: List<String>,
+        startIndex: Int,
+        preferredLanguageCode: String? = null,
+        bookId: String = "default"
+    ) {
+        startReadingItems(
+            paragraphItems = paragraphs.map { TtsParagraphItem(it, BlockKind.PARAGRAPH) },
+            startIndex = startIndex,
+            preferredLanguageCode = preferredLanguageCode,
+            bookId = bookId
+        )
+    }
+
+    fun startReadingItems(
+        paragraphItems: List<TtsParagraphItem>,
+        startIndex: Int,
+        preferredLanguageCode: String? = null,
+        bookId: String = "default"
+    ) {
+        if (paragraphItems.isEmpty()) return
+        currentBookId = bookId
+        items = paragraphItems
         currentIndex = startIndex.coerceIn(0, items.lastIndex)
+
         if (!preferredLanguageCode.isNullOrBlank() && _state.value.initialized) {
             val locale = Locale.forLanguageTag(
                 when {
@@ -120,18 +245,41 @@ class TtsController(context: Context) : TextToSpeech.OnInitListener {
             )
             if ((tts?.isLanguageAvailable(locale) ?: -1) >= TextToSpeech.LANG_AVAILABLE) {
                 tts?.language = locale
-                _state.update { it.copy(selectedLanguageTag = locale.toLanguageTag()) }
+                val updatedVoices = tts?.let { loadVoicesForLanguage(it, locale.language) }.orEmpty()
+                val chosen = updatedVoices.firstOrNull { it.name == _state.value.selectedVoiceName }
+                    ?: updatedVoices.firstOrNull()
+                chosen?.let { v -> tts?.let { applySystemVoice(it, v.name) } }
+                _state.update {
+                    it.copy(
+                        selectedLanguageTag = locale.toLanguageTag(),
+                        availableSystemVoices = updatedVoices,
+                        selectedVoiceName = chosen?.name
+                    )
+                }
             }
         }
+
         _state.update {
-            it.copy(visible = true, speaking = true, paused = false, activeParagraphIndex = currentIndex, errorMessage = null)
+            it.copy(
+                visible = true,
+                speaking = true,
+                paused = false,
+                activeParagraphIndex = currentIndex,
+                errorMessage = null,
+                neuralFallbackSuggested = false
+            )
         }
         speakCurrent()
     }
 
-    fun updateChapterParagraphs(items: List<String>, startIndex: Int = 0) {
-        paragraphs = items
+    fun updateChapterParagraphs(paragraphs: List<String>, startIndex: Int = 0) {
+        updateChapterItems(paragraphs.map { TtsParagraphItem(it, BlockKind.PARAGRAPH) }, startIndex)
+    }
+
+    fun updateChapterItems(paragraphItems: List<TtsParagraphItem>, startIndex: Int = 0) {
+        items = paragraphItems
         currentIndex = startIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
+        cancelPrefetch()
         if (_state.value.speaking) {
             speakCurrent()
         }
@@ -139,81 +287,160 @@ class TtsController(context: Context) : TextToSpeech.OnInitListener {
 
     fun togglePlayPause() {
         val st = _state.value
-        if (st.speaking) {
-            tts?.stop()
-            _state.update { it.copy(speaking = false, paused = true) }
-        } else {
-            if (paragraphs.isNotEmpty()) {
-                _state.update { it.copy(speaking = true, paused = false, visible = true) }
-                speakCurrent()
+        if (st.speaking || st.buffering) {
+            stopActivePlaybackOnly()
+            _state.update { it.copy(speaking = false, buffering = false, paused = true) }
+        } else if (items.isNotEmpty()) {
+            _state.update {
+                it.copy(
+                    speaking = true,
+                    paused = false,
+                    visible = true,
+                    errorMessage = null,
+                    neuralFallbackSuggested = false
+                )
             }
+            speakCurrent()
         }
     }
 
     fun skipNext() {
-        if (paragraphs.isEmpty()) return
-        if (currentIndex < paragraphs.lastIndex) {
+        if (items.isEmpty()) return
+        if (currentIndex < items.lastIndex) {
             currentIndex++
             speakCurrent()
         } else if (onChapterFinished?.invoke() == true) {
-            // callback updates paragraphs and continues
+            // callback loads next chapter
         } else {
             stop()
         }
     }
 
     fun skipPrev() {
-        if (paragraphs.isEmpty()) return
-        if (currentIndex > 0) {
-            currentIndex--
-            speakCurrent()
-        } else {
-            speakCurrent()
-        }
+        if (items.isEmpty()) return
+        if (currentIndex > 0) currentIndex--
+        speakCurrent()
     }
 
     fun setSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.5f, 2.5f)
         tts?.setSpeechRate(clamped)
         _state.update { it.copy(speed = clamped) }
-        if (_state.value.speaking) speakCurrent()
+        audioTrack?.let { track ->
+            runCatching {
+                track.playbackParams = PlaybackParams().setSpeed(clamped).setPitch(_state.value.pitch)
+            }
+        }
+        if (_state.value.speaking && _state.value.engineMode == TtsEngineMode.SYSTEM_OFFLINE) {
+            speakCurrent()
+        }
     }
 
     fun setPitch(pitch: Float) {
         val clamped = pitch.coerceIn(0.7f, 1.5f)
         tts?.setPitch(clamped)
         _state.update { it.copy(pitch = clamped) }
-        if (_state.value.speaking) speakCurrent()
+        audioTrack?.let { track ->
+            runCatching {
+                track.playbackParams = PlaybackParams().setSpeed(_state.value.speed).setPitch(clamped)
+            }
+        }
+        if (_state.value.speaking && _state.value.engineMode == TtsEngineMode.SYSTEM_OFFLINE) {
+            speakCurrent()
+        }
+    }
+
+    fun setEngineMode(mode: TtsEngineMode) {
+        if (mode == _state.value.engineMode) return
+        val wasActive = _state.value.speaking || _state.value.buffering
+        stopActivePlaybackOnly()
+        cancelPrefetch()
+        settingsStore?.updateTtsSettings { it.copy(engineMode = mode) }
+        _state.update {
+            it.copy(
+                engineMode = mode,
+                errorMessage = null,
+                neuralFallbackSuggested = false,
+                buffering = false
+            )
+        }
+        if (wasActive && items.isNotEmpty()) {
+            speakCurrent()
+        }
+    }
+
+    fun setGeminiVoice(voiceName: String) {
+        settingsStore?.updateTtsSettings { it.copy(geminiVoiceName = voiceName) }
+        cancelPrefetch()
+        _state.update { it.copy(geminiVoiceName = voiceName, errorMessage = null) }
+        if ((_state.value.speaking || _state.value.buffering) && _state.value.engineMode == TtsEngineMode.NEURAL_GEMINI) {
+            speakCurrent()
+        }
+    }
+
+    fun setGeminiStyle(style: TtsVoiceStyle) {
+        settingsStore?.updateTtsSettings { it.copy(geminiVoiceStyle = style) }
+        cancelPrefetch()
+        _state.update { it.copy(geminiVoiceStyle = style, errorMessage = null) }
+        if ((_state.value.speaking || _state.value.buffering) && _state.value.engineMode == TtsEngineMode.NEURAL_GEMINI) {
+            speakCurrent()
+        }
+    }
+
+    fun setPausePreset(preset: TtsPausePreset) {
+        settingsStore?.updateTtsSettings { it.copy(pausePreset = preset) }
+        _state.update { it.copy(pausePreset = preset) }
+        if (_state.value.speaking && _state.value.engineMode == TtsEngineMode.SYSTEM_OFFLINE) {
+            speakCurrent()
+        }
+    }
+
+    fun setExpressiveIntonation(enabled: Boolean) {
+        settingsStore?.updateTtsSettings { it.copy(expressiveIntonation = enabled) }
+        _state.update { it.copy(expressiveIntonation = enabled) }
+        if (_state.value.speaking && _state.value.engineMode == TtsEngineMode.SYSTEM_OFFLINE) {
+            speakCurrent()
+        }
+    }
+
+    fun setSystemVoice(voiceName: String) {
+        settingsStore?.updateTtsSettings { it.copy(systemVoiceName = voiceName) }
+        tts?.let { applySystemVoice(it, voiceName) }
+        _state.update { it.copy(selectedVoiceName = voiceName) }
+        if (_state.value.speaking && _state.value.engineMode == TtsEngineMode.SYSTEM_OFFLINE) {
+            speakCurrent()
+        }
     }
 
     fun setLanguageTag(tag: String) {
         val locale = Locale.forLanguageTag(tag)
         tts?.language = locale
-        val bestVoice: Voice? = runCatching {
-            tts?.voices?.firstOrNull { it.locale.language == locale.language && !it.isNetworkConnectionRequired }
-        }.getOrNull()
-        if (bestVoice != null) runCatching { tts?.voice = bestVoice }
-        _state.update { it.copy(selectedLanguageTag = tag, selectedVoiceName = bestVoice?.name) }
-        if (_state.value.speaking) speakCurrent()
+        val updatedVoices = tts?.let { loadVoicesForLanguage(it, locale.language) }.orEmpty()
+        val chosen = updatedVoices.firstOrNull()
+        chosen?.let { v -> tts?.let { applySystemVoice(it, v.name) } }
+        _state.update {
+            it.copy(
+                selectedLanguageTag = tag,
+                availableSystemVoices = updatedVoices,
+                selectedVoiceName = chosen?.name
+            )
+        }
+        if (_state.value.speaking && _state.value.engineMode == TtsEngineMode.SYSTEM_OFFLINE) {
+            speakCurrent()
+        }
     }
 
     fun setSleepTimer(minutes: Int?, stopAtChapterEnd: Boolean = false) {
         sleepJob?.cancel()
         if (stopAtChapterEnd) {
-            _state.update {
-                it.copy(stopAtChapterEnd = true, sleepTimerMinutes = null, sleepRemainingSeconds = null)
-            }
+            _state.update { it.copy(stopAtChapterEnd = true, sleepTimerMinutes = null, sleepRemainingSeconds = null) }
             return
         }
         if (minutes == null || minutes <= 0) {
-            _state.update {
-                it.copy(stopAtChapterEnd = false, sleepTimerMinutes = null, sleepRemainingSeconds = null)
-            }
+            _state.update { it.copy(stopAtChapterEnd = false, sleepTimerMinutes = null, sleepRemainingSeconds = null) }
             return
         }
-        _state.update {
-            it.copy(stopAtChapterEnd = false, sleepTimerMinutes = minutes, sleepRemainingSeconds = minutes * 60)
-        }
+        _state.update { it.copy(stopAtChapterEnd = false, sleepTimerMinutes = minutes, sleepRemainingSeconds = minutes * 60) }
         sleepJob = scope.launch {
             var remaining = minutes * 60
             while (remaining > 0) {
@@ -240,29 +467,62 @@ class TtsController(context: Context) : TextToSpeech.OnInitListener {
                 }
             }
         }
-        val params = Bundle()
-        tts?.speak(text.take(400), TextToSpeech.QUEUE_FLUSH, params, "oneshot_${System.currentTimeMillis()}")
+        val normalized = if (_state.value.selectedLanguageTag.startsWith("ru", true)) {
+            RussianTtsProsody.normalizeForRussianSpeech(text.take(400))
+        } else text.take(400)
+        tts?.speak(normalized, TextToSpeech.QUEUE_FLUSH, Bundle(), "oneshot_${System.currentTimeMillis()}")
     }
 
     fun stop(hideBar: Boolean = false) {
         sleepJob?.cancel()
-        tts?.stop()
+        stopActivePlaybackOnly()
+        cancelPrefetch()
         _state.update {
             it.copy(
                 speaking = false,
+                buffering = false,
                 paused = false,
                 visible = if (hideBar) false else it.visible,
                 activeParagraphIndex = if (hideBar) -1 else currentIndex,
                 sleepTimerMinutes = null,
                 sleepRemainingSeconds = null,
-                stopAtChapterEnd = false
+                stopAtChapterEnd = false,
+                errorMessage = null,
+                neuralFallbackSuggested = false
             )
         }
     }
 
-    private fun handleUtteranceCompleted() {
-        if (!_state.value.speaking) return
-        if (currentIndex < paragraphs.lastIndex) {
+    private fun stopActivePlaybackOnly() {
+        playbackToken++
+        neuralJob?.cancel()
+        neuralJob = null
+        releaseAudioTrack()
+        tts?.stop()
+    }
+
+    private fun cancelPrefetch() {
+        prefetchJob?.cancel()
+        prefetchJob = null
+        prefetchedKey = null
+    }
+
+    private fun releaseAudioTrack() {
+        val track = audioTrack
+        audioTrack = null
+        if (track != null) {
+            runCatching {
+                track.pause()
+                track.flush()
+                track.stop()
+            }
+            runCatching { track.release() }
+        }
+    }
+
+    private fun handleParagraphFinished() {
+        if (!_state.value.speaking && !_state.value.buffering) return
+        if (currentIndex < items.lastIndex) {
             currentIndex++
             speakCurrent()
         } else {
@@ -278,19 +538,253 @@ class TtsController(context: Context) : TextToSpeech.OnInitListener {
     }
 
     private fun speakCurrent() {
-        val text = paragraphs.getOrNull(currentIndex)?.trim().orEmpty()
-        if (text.isEmpty()) {
-            handleUtteranceCompleted()
+        val item = items.getOrNull(currentIndex)
+        val rawText = item?.text?.trim().orEmpty()
+        if (item == null || rawText.isEmpty()) {
+            handleParagraphFinished()
             return
         }
-        _state.update { it.copy(activeParagraphIndex = currentIndex, speaking = true, paused = false) }
+
+        stopActivePlaybackOnly()
+        val token = playbackToken
+        _state.update {
+            it.copy(
+                activeParagraphIndex = currentIndex,
+                speaking = true,
+                paused = false,
+                errorMessage = null,
+                neuralFallbackSuggested = false
+            )
+        }
         onParagraphChanged?.invoke(currentIndex)
-        val params = Bundle()
-        tts?.speak(text.take(3800), TextToSpeech.QUEUE_FLUSH, params, "p_$currentIndex")
+
+        if (_state.value.engineMode == TtsEngineMode.NEURAL_GEMINI && companionService != null) {
+            speakWithGeminiNeural(item, token)
+        } else {
+            speakWithSystemRussian(item, token)
+        }
+    }
+
+    // --- System offline Russian TTS with punctuation pauses & intonation ---
+
+    private fun speakWithSystemRussian(item: TtsParagraphItem, token: Long) {
+        val engine = tts ?: run {
+            _state.update { it.copy(speaking = false, errorMessage = "Системный TTS недоступен.") }
+            return
+        }
+        val st = _state.value
+        val isRussian = st.selectedLanguageTag.startsWith("ru", true) || item.text.any { it in '\u0400'..'\u04FF' }
+        pendingSegments = if (isRussian) {
+            RussianTtsProsody.buildSegments(
+                rawParagraph = item.text,
+                kind = item.kind,
+                preset = st.pausePreset,
+                expressiveIntonation = st.expressiveIntonation
+            )
+        } else {
+            listOf(SpeechSegment(item.text.take(3600), st.pausePreset.paragraphPauseMs))
+        }
+        if (pendingSegments.isEmpty()) {
+            handleParagraphFinished()
+            return
+        }
+        currentSegmentIndex = 0
+        _state.update { it.copy(buffering = false) }
+        enqueueCurrentSystemSegment(engine, token)
+    }
+
+    private fun enqueueCurrentSystemSegment(engine: TextToSpeech, token: Long) {
+        if (token != playbackToken) return
+        val seg = pendingSegments.getOrNull(currentSegmentIndex) ?: run {
+            handleParagraphFinished()
+            return
+        }
+        val st = _state.value
+        engine.setPitch((st.pitch * seg.pitchMultiplier).coerceIn(0.65f, 1.6f))
+        engine.setSpeechRate((st.speed * seg.rateMultiplier).coerceIn(0.5f, 2.5f))
+
+        val isLast = currentSegmentIndex == pendingSegments.lastIndex
+        val utterId = if (isLast) "seg_${token}_end_$currentSegmentIndex" else "seg_${token}_mid_$currentSegmentIndex"
+        val silenceId = "sil_${token}_$currentSegmentIndex"
+
+        engine.speak(seg.text.take(3600), TextToSpeech.QUEUE_FLUSH, Bundle(), utterId)
+        if (seg.pauseAfterMs > 0L) {
+            engine.playSilentUtterance(seg.pauseAfterMs, TextToSpeech.QUEUE_ADD, silenceId)
+        }
+    }
+
+    private fun handleSystemUtteranceDone(utteranceId: String) {
+        val tokenPrefix = "seg_${playbackToken}_"
+        val silPrefix = "sil_${playbackToken}_"
+        if (!utteranceId.startsWith(tokenPrefix) && !utteranceId.startsWith(silPrefix)) return
+
+        // If utterance had a trailing silence, wait for the silence utterance to finish
+        val segIdx = utteranceId.substringAfterLast('_').toIntOrNull() ?: return
+        if (utteranceId.startsWith(tokenPrefix)) {
+            val seg = pendingSegments.getOrNull(segIdx)
+            if (seg != null && seg.pauseAfterMs > 0L) return
+        }
+
+        if (segIdx != currentSegmentIndex) return
+        val nextSegIdx = currentSegmentIndex + 1
+        if (nextSegIdx < pendingSegments.size) {
+            currentSegmentIndex = nextSegIdx
+            tts?.let { enqueueCurrentSystemSegment(it, playbackToken) }
+        } else {
+            handleParagraphFinished()
+        }
+    }
+
+    // --- Gemini Neural Russian TTS with caching & next-paragraph prefetch ---
+
+    private fun speakWithGeminiNeural(item: TtsParagraphItem, token: Long) {
+        val service = companionService ?: return
+        val st = _state.value
+        val model = settingsStore?.getTtsSettings()?.geminiTtsModel ?: "gemini-3.8-flash-tts"
+        val text = RussianTtsProsody.normalizeForRussianSpeech(item.text).ifBlank { item.text.trim() }
+        val cacheKey = "$currentBookId|$model|${st.geminiVoiceName}|${st.geminiVoiceStyle.name}|$text"
+
+        neuralJob = scope.launch {
+            _state.update { it.copy(buffering = true, errorMessage = null, neuralFallbackSuggested = false) }
+            try {
+                val pcmBytes = if (prefetchedKey == cacheKey && prefetchJob != null) {
+                    val result = prefetchJob?.await()
+                    cancelPrefetch()
+                    result
+                } else {
+                    loadOrSynthesizeAudio(service, model, st.geminiVoiceName, st.geminiVoiceStyle, text)
+                } ?: throw IllegalStateException("Не удалось получить аудио от Gemini.")
+
+                if (token != playbackToken || !isActive) return@launch
+
+                // Start prefetching next paragraph while current plays
+                schedulePrefetchForNext(model, st.geminiVoiceName, st.geminiVoiceStyle)
+
+                _state.update { it.copy(buffering = false, speaking = true) }
+                playPcm24k(pcmBytes, token)
+
+                if (token != playbackToken || !isActive) return@launch
+                val pauseMs = st.pausePreset.paragraphPauseMs
+                if (pauseMs > 0L) delay(pauseMs)
+                if (token == playbackToken && isActive && _state.value.speaking) {
+                    handleParagraphFinished()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (token != playbackToken) return@launch
+                Log.w(TAG, "Gemini neural TTS error", e)
+                _state.update {
+                    it.copy(
+                        speaking = false,
+                        buffering = false,
+                        paused = true,
+                        errorMessage = e.localizedMessage ?: "Ошибка нейро-озвучки Gemini.",
+                        neuralFallbackSuggested = true
+                    )
+                }
+            }
+        }
+    }
+
+    private fun schedulePrefetchForNext(model: String, voiceName: String, style: TtsVoiceStyle) {
+        val nextItem = items.getOrNull(currentIndex + 1) ?: return
+        val nextText = RussianTtsProsody.normalizeForRussianSpeech(nextItem.text).ifBlank { nextItem.text.trim() }
+        if (nextText.isBlank()) return
+        val key = "$currentBookId|$model|$voiceName|${style.name}|$nextText"
+        if (prefetchedKey == key) return
+        cancelPrefetch()
+        val service = companionService ?: return
+        prefetchedKey = key
+        prefetchJob = scope.async(Dispatchers.IO) {
+            runCatching { loadOrSynthesizeAudio(service, model, voiceName, style, nextText) }.getOrNull()
+        }
+    }
+
+    private suspend fun loadOrSynthesizeAudio(
+        service: AiCompanionService,
+        model: String,
+        voiceName: String,
+        style: TtsVoiceStyle,
+        text: String
+    ): ByteArray = withContext(Dispatchers.IO) {
+        val cacheFile = companionStore?.audioCacheFile(currentBookId, model, voiceName, style.name, text)
+        if (cacheFile != null) {
+            companionStore.readCachedAudio(cacheFile)?.let { return@withContext it }
+        }
+        val audio = service.synthesizeSpeechPcm(
+            text = text,
+            voiceName = voiceName,
+            style = style,
+            preferredModel = model
+        )
+        if (cacheFile != null) {
+            companionStore.saveCachedAudio(cacheFile, audio.pcmBytes)
+        }
+        audio.pcmBytes
+    }
+
+    private suspend fun playPcm24k(pcmBytes: ByteArray, token: Long) = withContext(Dispatchers.IO) {
+        val sampleRate = 24000
+        val minBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(minBuf * 2)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+
+        audioTrack = track
+        try {
+            runCatching {
+                val st = _state.value
+                track.playbackParams = PlaybackParams().setSpeed(st.speed).setPitch(st.pitch)
+            }
+            track.play()
+
+            val chunkSize = minBuf
+            var offset = 0
+            while (offset < pcmBytes.size && isActive && token == playbackToken) {
+                val count = (pcmBytes.size - offset).coerceAtMost(chunkSize)
+                val written = track.write(pcmBytes, offset, count)
+                if (written < 0) break
+                offset += count
+            }
+            // Wait briefly for remaining hardware buffer to drain
+            if (isActive && token == playbackToken) {
+                val drainMs = ((minBuf.toDouble() / (sampleRate * 2)) * 1000.0 / _state.value.speed).toLong().coerceIn(80L, 400L)
+                delay(drainMs)
+            }
+        } finally {
+            if (audioTrack === track) {
+                releaseAudioTrack()
+            } else {
+                runCatching { track.stop() }
+                runCatching { track.release() }
+            }
+        }
     }
 
     fun release() {
         sleepJob?.cancel()
+        stopActivePlaybackOnly()
+        cancelPrefetch()
         runCatching {
             tts?.stop()
             tts?.shutdown()

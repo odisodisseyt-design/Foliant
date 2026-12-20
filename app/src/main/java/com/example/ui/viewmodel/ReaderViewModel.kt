@@ -4,17 +4,28 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AiAssistantRepository
+import com.example.data.AiCompanionService
 import com.example.data.AnnotationKind
+import com.example.data.BookCompanionData
+import com.example.data.BookCompanionStore
 import com.example.data.BookRecord
 import com.example.data.BookStatus
+import com.example.data.ChapterTranslationStatus
 import com.example.data.ChatMessage
 import com.example.data.FoliantDataSource
+import com.example.data.GlossaryEntry
 import com.example.data.HighlightColor
 import com.example.data.ParsedBook
 import com.example.data.ReaderSettings
+import com.example.data.TextBlock
+import com.example.data.TextDisplayMode
+import com.example.data.TranslatedChapter
+import com.example.data.TranslationJobProgress
+import com.example.data.TranslationStyle
 import com.example.engine.BookParsers
 import com.example.engine.BookStorage
 import com.example.engine.TtsController
+import com.example.engine.TtsParagraphItem
 import com.example.engine.TtsUiState
 import com.example.ui.state.AiStreamState
 import com.example.ui.state.DictionaryCardResult
@@ -40,6 +51,8 @@ class ReaderViewModel(
     private val book: BookRecord,
     private val repository: FoliantDataSource,
     private val aiRepository: AiAssistantRepository,
+    private val companionService: AiCompanionService,
+    private val companionStore: BookCompanionStore,
     private val bookStorage: BookStorage,
     val ttsController: TtsController
 ) : ViewModel() {
@@ -82,9 +95,24 @@ class ReaderViewModel(
 
     val ttsState: StateFlow<TtsUiState> = ttsController.state
 
+    // Translation, Auto-Glossary & Spoiler-Free Handbook state
+    private val _companionData = MutableStateFlow(BookCompanionData())
+    val companionData: StateFlow<BookCompanionData> = _companionData.asStateFlow()
+
+    private val _translationProgress = MutableStateFlow(TranslationJobProgress())
+    val translationProgress: StateFlow<TranslationJobProgress> = _translationProgress.asStateFlow()
+
+    private val _handbookLoading = MutableStateFlow(false)
+    val handbookLoading: StateFlow<Boolean> = _handbookLoading.asStateFlow()
+
+    private val _handbookError = MutableStateFlow<String?>(null)
+    val handbookError: StateFlow<String?> = _handbookError.asStateFlow()
+
     private var saveProgressJob: Job? = null
     private var aiJob: Job? = null
     private var lookupJob: Job? = null
+    private var translationJob: Job? = null
+    private var handbookJob: Job? = null
 
     init {
         ttsController.onParagraphChanged = { pIdx ->
@@ -97,13 +125,15 @@ class ReaderViewModel(
                 val nextIdx = _currentChapterIndex.value + 1
                 _currentChapterIndex.value = nextIdx
                 _currentParagraphIndex.value = 0
-                val nextParagraphs = parsed.chapters[nextIdx].blocks.map { it.text }
-                ttsController.updateChapterParagraphs(nextParagraphs, 0)
+                ttsController.updateChapterItems(buildTtsItemsForChapter(parsed, nextIdx), 0)
                 scheduleProgressSave()
                 true
             } else {
                 false
             }
+        }
+        viewModelScope.launch {
+            _companionData.value = companionStore.load(book.id)
         }
         loadBookContent()
     }
@@ -162,8 +192,7 @@ class ReaderViewModel(
         _currentParagraphIndex.value = safePara
         _progressPercent.value = computeProgress(parsed, safeChapter, safePara)
         if (ttsController.state.value.speaking && !parsed.isPdf) {
-            val paras = parsed.chapters[safeChapter].blocks.map { it.text }
-            ttsController.updateChapterParagraphs(paras, safePara)
+            ttsController.updateChapterItems(buildTtsItemsForChapter(parsed, safeChapter), safePara)
         }
         scheduleProgressSave()
     }
@@ -244,17 +273,346 @@ class ReaderViewModel(
 
     // --- TTS ---
 
+    private fun buildTtsItemsForChapter(parsed: ParsedBook, chapterIdx: Int): List<TtsParagraphItem> {
+        val ch = parsed.chapters.getOrNull(chapterIdx) ?: return emptyList()
+        val data = _companionData.value
+        val useTranslation = data.displayMode != TextDisplayMode.ORIGINAL
+        val translatedBlocks = if (useTranslation) data.translations[chapterIdx]?.blocks.orEmpty() else emptyMap()
+        return ch.blocks.map { block ->
+            val spoken = translatedBlocks[block.index]?.takeIf { it.isNotBlank() } ?: block.text
+            TtsParagraphItem(text = spoken, kind = block.kind)
+        }
+    }
+
+    private fun preferredTtsLanguage(parsed: ParsedBook): String {
+        val data = _companionData.value
+        val hasTranslatedChapter = data.translations[_currentChapterIndex.value]?.blocks?.isNotEmpty() == true
+        return if (data.displayMode != TextDisplayMode.ORIGINAL && hasTranslatedChapter) "ru-RU" else parsed.language
+    }
+
     fun startTtsFrom(paragraphIndex: Int, settings: ReaderSettings) {
         val parsed = (_bookState.value as? UiState.Success)?.data ?: return
         if (parsed.isPdf) {
             _toastMessage.value = "Озвучка PDF доступна для текстовых книг (EPUB, FB2, TXT, MD)."
             return
         }
-        val ch = parsed.chapters.getOrNull(_currentChapterIndex.value) ?: return
-        val items = ch.blocks.map { it.text }
+        val items = buildTtsItemsForChapter(parsed, _currentChapterIndex.value)
         ttsController.setSpeed(settings.ttsSpeed.toFloat())
         ttsController.setPitch(settings.ttsPitch.toFloat())
-        ttsController.startReading(items, paragraphIndex, parsed.language)
+        ttsController.startReadingItems(
+            paragraphItems = items,
+            startIndex = paragraphIndex,
+            preferredLanguageCode = preferredTtsLanguage(parsed),
+            bookId = book.id
+        )
+    }
+
+    // --- Translation, Auto-Glossary & Spoiler-Free Handbook ---
+
+    private fun persistCompanion(next: BookCompanionData) {
+        _companionData.value = next
+        viewModelScope.launch {
+            companionStore.save(book.id, next)
+        }
+    }
+
+    fun setDisplayMode(mode: TextDisplayMode) {
+        val next = _companionData.value.copy(displayMode = mode)
+        persistCompanion(next)
+        val parsed = (_bookState.value as? UiState.Success)?.data
+        if (parsed != null && !parsed.isPdf && ttsController.state.value.speaking) {
+            ttsController.updateChapterItems(
+                buildTtsItemsForChapter(parsed, _currentChapterIndex.value),
+                _currentParagraphIndex.value
+            )
+        }
+    }
+
+    fun setTranslationStyle(style: TranslationStyle) {
+        persistCompanion(_companionData.value.copy(style = style))
+    }
+
+    fun updateGlossaryEntry(entry: GlossaryEntry) {
+        val updated = _companionData.value.glossary.map {
+            if (it.id == entry.id) entry.copy(manualOverride = true) else it
+        }
+        persistCompanion(_companionData.value.copy(glossary = updated))
+        _toastMessage.value = "Термин глоссария обновлён."
+    }
+
+    fun addManualGlossaryEntry(original: String, translation: String, category: String, note: String) {
+        val orig = original.trim()
+        val trans = translation.trim()
+        if (orig.isEmpty() || trans.isEmpty()) return
+        val newEntry = GlossaryEntry(
+            id = "g_${UUID.randomUUID().toString().replace("-", "").take(10)}",
+            original = orig,
+            translation = trans,
+            category = category.ifBlank { "Термин" },
+            note = note.trim(),
+            manualOverride = true
+        )
+        persistCompanion(_companionData.value.copy(glossary = _companionData.value.glossary + newEntry))
+        _toastMessage.value = "Термин добавлен в глоссарий."
+    }
+
+    fun deleteGlossaryEntry(entryId: String) {
+        val next = _companionData.value.glossary.filterNot { it.id == entryId }
+        persistCompanion(_companionData.value.copy(glossary = next))
+    }
+
+    fun translateCurrentChapter() {
+        val parsed = (_bookState.value as? UiState.Success)?.data ?: return
+        if (parsed.isPdf) {
+            _toastMessage.value = "Поглавный перевод поддерживается для EPUB, FB2, TXT и MD."
+            return
+        }
+        launchTranslationQueue(parsed, listOf(_currentChapterIndex.value))
+    }
+
+    fun translateEntireBook() {
+        val parsed = (_bookState.value as? UiState.Success)?.data ?: return
+        if (parsed.isPdf) {
+            _toastMessage.value = "Поглавный перевод поддерживается для EPUB, FB2, TXT и MD."
+            return
+        }
+        val currentTranslations = _companionData.value.translations
+        val remaining = parsed.chapters.map { it.index }.filter { idx ->
+            currentTranslations[idx]?.status != ChapterTranslationStatus.DONE
+        }
+        if (remaining.isEmpty()) {
+            _toastMessage.value = "Вся книга уже переведена на русский."
+            return
+        }
+        launchTranslationQueue(parsed, remaining)
+    }
+
+    fun pauseTranslation() {
+        translationJob?.cancel()
+        translationJob = null
+        _translationProgress.update {
+            it.copy(
+                running = false,
+                paused = true,
+                statusText = "Перевод на паузе. Прогресс сохранён."
+            )
+        }
+    }
+
+    fun clearTranslations() {
+        translationJob?.cancel()
+        translationJob = null
+        _translationProgress.value = TranslationJobProgress()
+        persistCompanion(
+            _companionData.value.copy(
+                displayMode = TextDisplayMode.ORIGINAL,
+                translations = emptyMap()
+            )
+        )
+        _toastMessage.value = "Перевод книги очищен."
+    }
+
+    private fun launchTranslationQueue(parsed: ParsedBook, chapterIndices: List<Int>) {
+        if (chapterIndices.isEmpty()) return
+        translationJob?.cancel()
+        translationJob = viewModelScope.launch {
+            val totalBooksChapters = parsed.chapters.size
+            val style = _companionData.value.style
+            var completedNow = _companionData.value.translations.values.count { it.status == ChapterTranslationStatus.DONE }
+
+            _translationProgress.value = TranslationJobProgress(
+                running = true,
+                paused = false,
+                currentChapterIndex = chapterIndices.first(),
+                totalChapters = totalBooksChapters,
+                completedChapters = completedNow,
+                statusText = "Подготовка перевода…"
+            )
+
+            try {
+                for (chIdx in chapterIndices) {
+                    val chapter = parsed.chapters.getOrNull(chIdx) ?: continue
+                    _translationProgress.update {
+                        it.copy(
+                            currentChapterIndex = chIdx,
+                            completedChapters = completedNow,
+                            statusText = "Обновляем глоссарий для главы ${chIdx + 1}…"
+                        )
+                    }
+
+                    // 1. Auto-glossary extraction for new names/terms
+                    val chapterText = chapter.blocks.joinToString("\n") { it.text }
+                    val existingGlossary = _companionData.value.glossary
+                    val newTerms = runCatching {
+                        companionService.extractGlossaryTerms(
+                            bookTitle = parsed.title,
+                            bookAuthor = parsed.author,
+                            chapterText = chapterText,
+                            existingGlossary = existingGlossary
+                        )
+                    }.getOrElse { e ->
+                        if (e is CancellationException) throw e
+                        if (e is IllegalStateException && e.message?.contains("API ключ") == true) throw e
+                        Log.w(TAG, "Glossary extraction skipped for chapter $chIdx", e)
+                        emptyList()
+                    }
+
+                    if (newTerms.isNotEmpty()) {
+                        val merged = _companionData.value.glossary + newTerms
+                        persistCompanion(_companionData.value.copy(glossary = merged))
+                    }
+
+                    // 2. Chunked translation preserving paragraph indices
+                    val translatedBlocks = _companionData.value.translations[chIdx]?.blocks.orEmpty().toMutableMap()
+                    var translatedTitle = _companionData.value.translations[chIdx]?.translatedTitle.orEmpty()
+                    val chunks = buildTranslationChunks(chapter.blocks, maxChars = 2200)
+                    var previousContext = ""
+
+                    chunks.forEachIndexed { chunkIdx, chunk ->
+                        _translationProgress.update {
+                            it.copy(
+                                statusText = "Перевод главы ${chIdx + 1} из $totalBooksChapters (блок ${chunkIdx + 1}/${chunks.size})…"
+                            )
+                        }
+                        val chunkRes = companionService.translateChunk(
+                            bookTitle = parsed.title,
+                            bookAuthor = parsed.author,
+                            chapterTitleToTranslate = if (chunkIdx == 0) chapter.title else null,
+                            blocks = chunk,
+                            style = style,
+                            glossary = _companionData.value.glossary,
+                            previousContext = previousContext
+                        )
+                        if (chunkIdx == 0 && !chunkRes.translatedTitle.isNullOrBlank()) {
+                            translatedTitle = chunkRes.translatedTitle
+                        }
+                        translatedBlocks.putAll(chunkRes.blocks)
+                        previousContext = chunk.lastOrNull()?.text.orEmpty()
+
+                        // Save incremental progress after every chunk
+                        val partialMap = _companionData.value.translations.toMutableMap()
+                        partialMap[chIdx] = TranslatedChapter(
+                            chapterIndex = chIdx,
+                            translatedTitle = translatedTitle.ifBlank { chapter.title },
+                            blocks = translatedBlocks.toMap(),
+                            status = ChapterTranslationStatus.IN_PROGRESS,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        persistCompanion(_companionData.value.copy(translations = partialMap))
+                    }
+
+                    val doneMap = _companionData.value.translations.toMutableMap()
+                    doneMap[chIdx] = TranslatedChapter(
+                        chapterIndex = chIdx,
+                        translatedTitle = translatedTitle.ifBlank { chapter.title },
+                        blocks = translatedBlocks.toMap(),
+                        status = ChapterTranslationStatus.DONE,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    // Switch reader to Translated automatically after the very first finished chapter
+                    val nextMode = if (_companionData.value.displayMode == TextDisplayMode.ORIGINAL) {
+                        TextDisplayMode.TRANSLATED
+                    } else {
+                        _companionData.value.displayMode
+                    }
+                    persistCompanion(_companionData.value.copy(displayMode = nextMode, translations = doneMap))
+                    completedNow = doneMap.values.count { it.status == ChapterTranslationStatus.DONE }
+                }
+
+                _translationProgress.value = TranslationJobProgress(
+                    running = false,
+                    paused = false,
+                    totalChapters = totalBooksChapters,
+                    completedChapters = completedNow,
+                    statusText = "Перевод готов ($completedNow из $totalBooksChapters глав)."
+                )
+                _toastMessage.value = "Перевод завершён!"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Translation failed", e)
+                val msg = e.localizedMessage ?: "Не удалось перевести главу."
+                val chIdx = _translationProgress.value.currentChapterIndex
+                if (chIdx >= 0) {
+                    val errMap = _companionData.value.translations.toMutableMap()
+                    val existing = errMap[chIdx]
+                    errMap[chIdx] = (existing ?: TranslatedChapter(chapterIndex = chIdx)).copy(
+                        status = ChapterTranslationStatus.ERROR,
+                        errorMessage = msg,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    persistCompanion(_companionData.value.copy(translations = errMap))
+                }
+                _translationProgress.update {
+                    it.copy(
+                        running = false,
+                        paused = true,
+                        statusText = "Остановлено из-за ошибки",
+                        errorMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    private fun buildTranslationChunks(blocks: List<TextBlock>, maxChars: Int): List<List<TextBlock>> {
+        val result = mutableListOf<List<TextBlock>>()
+        var current = mutableListOf<TextBlock>()
+        var chars = 0
+        for (block in blocks) {
+            if (block.text.isBlank()) continue
+            if (current.isNotEmpty() && chars + block.text.length > maxChars) {
+                result.add(current)
+                current = mutableListOf()
+                chars = 0
+            }
+            current.add(block)
+            chars += block.text.length
+        }
+        if (current.isNotEmpty()) result.add(current)
+        return result
+    }
+
+    fun refreshHandbook() {
+        val parsed = (_bookState.value as? UiState.Success)?.data ?: return
+        if (parsed.isPdf) {
+            _handbookError.value = "Справочник доступен для текстовых книг (EPUB, FB2, TXT, MD)."
+            return
+        }
+        val upToChapter = _currentChapterIndex.value
+        handbookJob?.cancel()
+        handbookJob = viewModelScope.launch {
+            _handbookLoading.value = true
+            _handbookError.value = null
+            try {
+                val digest = buildString {
+                    val startIdx = (upToChapter - 5).coerceAtLeast(0)
+                    for (i in startIdx..upToChapter) {
+                        val ch = parsed.chapters.getOrNull(i) ?: continue
+                        appendLine("=== Глава ${i + 1}: ${ch.title} ===")
+                        val chText = ch.blocks.joinToString("\n") { it.text }.take(4000)
+                        appendLine(chText)
+                        appendLine()
+                    }
+                }
+                val handbook = companionService.generateHandbook(
+                    bookTitle = parsed.title,
+                    bookAuthor = parsed.author,
+                    coveredUpToChapter = upToChapter,
+                    chaptersDigest = digest,
+                    existingHandbook = _companionData.value.handbook
+                )
+                persistCompanion(_companionData.value.copy(handbook = handbook))
+                _toastMessage.value = "Справочник обновлён до главы ${upToChapter + 1}."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Handbook generation failed", e)
+                _handbookError.value = e.localizedMessage ?: "Не удалось обновить справочник."
+            } finally {
+                _handbookLoading.value = false
+            }
+        }
     }
 
     // --- Bookmarks, highlights & notes ---
@@ -490,6 +848,8 @@ class ReaderViewModel(
         saveProgressJob?.cancel()
         aiJob?.cancel()
         lookupJob?.cancel()
+        translationJob?.cancel()
+        handbookJob?.cancel()
         ttsController.stop(hideBar = true)
     }
 }

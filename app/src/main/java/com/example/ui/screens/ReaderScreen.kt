@@ -39,8 +39,10 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.TextFields
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -83,6 +85,8 @@ import com.example.data.PageMode
 import com.example.data.ParsedBook
 import com.example.data.ReaderSettings
 import com.example.data.TextBlock
+import com.example.data.TextDisplayMode
+import com.example.data.TranslatedChapter
 import com.example.ui.state.UiState
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.highlightPigment
@@ -116,11 +120,17 @@ fun ReaderScreen(
     val aiStreamState by readerViewModel.aiStreamState.collectAsState()
     val lookupState by readerViewModel.lookupState.collectAsState()
     val explainState by readerViewModel.explainState.collectAsState()
+    val companionData by readerViewModel.companionData.collectAsState()
+    val translationProgress by readerViewModel.translationProgress.collectAsState()
+    val handbookLoading by readerViewModel.handbookLoading.collectAsState()
+    val handbookError by readerViewModel.handbookError.collectAsState()
 
     var hudVisible by remember { mutableStateOf(false) }
     var showTypographySheet by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
     var showAiSheet by remember { mutableStateOf(false) }
+    var showTranslationSheet by remember { mutableStateOf(false) }
+    var showHandbookSheet by remember { mutableStateOf(false) }
     var selectedBlock by remember { mutableStateOf<Pair<Int, TextBlock>?>(null) }
 
     BackHandler {
@@ -191,6 +201,12 @@ fun ReaderScreen(
             is UiState.Success -> {
                 val parsed = state.data
                 val activeChapter = parsed.chapters.getOrNull(currentChapterIndex) ?: parsed.chapters.first()
+                val activeTranslation = companionData.translations[currentChapterIndex]
+                val displayChapterTitle = if (companionData.displayMode != TextDisplayMode.ORIGINAL && !activeTranslation?.translatedTitle.isNullOrBlank()) {
+                    activeTranslation!!.translatedTitle
+                } else {
+                    activeChapter.title
+                }
 
                 Column(
                     modifier = Modifier
@@ -207,13 +223,34 @@ fun ReaderScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = activeChapter.title,
+                            text = displayChapterTitle,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
+                        if (translationProgress.running) {
+                            Spacer(Modifier.width(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.clickable { showTranslationSheet = true }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(10.dp), strokeWidth = 1.5.dp)
+                                    Text(
+                                        text = "${translationProgress.completedChapters}/${translationProgress.totalChapters}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
+                        }
                         Spacer(Modifier.width(12.dp))
                         Text(
                             text = "${progressPercent.roundToInt()}%",
@@ -242,6 +279,8 @@ fun ReaderScreen(
                                 settings = settings,
                                 isDark = isDark,
                                 bookAnnotations = bookAnnotations,
+                                displayMode = companionData.displayMode,
+                                translations = companionData.translations,
                                 onChapterChanged = { idx -> readerViewModel.navigateTo(idx, 0) },
                                 onParagraphVisible = { idx -> readerViewModel.updateParagraphPosition(idx) },
                                 onTapCenter = { hudVisible = !hudVisible },
@@ -258,6 +297,8 @@ fun ReaderScreen(
                                 settings = settings,
                                 isDark = isDark,
                                 annotations = bookAnnotations.filter { it.chapterIndex.toInt() == currentChapterIndex },
+                                displayMode = companionData.displayMode,
+                                chapterTranslation = activeTranslation,
                                 onParagraphVisible = { idx -> readerViewModel.updateParagraphPosition(idx) },
                                 onTapCenter = { hudVisible = !hudVisible },
                                 onBlockClick = { block ->
@@ -293,6 +334,12 @@ fun ReaderScreen(
                                 readerViewModel.ttsController.setPitch(p)
                                 onUpdateSettings { it.copy(ttsPitch = p.toDouble()) }
                             },
+                            onEngineModeChange = { mode -> readerViewModel.ttsController.setEngineMode(mode) },
+                            onGeminiVoiceChange = { voice -> readerViewModel.ttsController.setGeminiVoice(voice) },
+                            onGeminiStyleChange = { style -> readerViewModel.ttsController.setGeminiStyle(style) },
+                            onPausePresetChange = { preset -> readerViewModel.ttsController.setPausePreset(preset) },
+                            onExpressiveChange = { enabled -> readerViewModel.ttsController.setExpressiveIntonation(enabled) },
+                            onSystemVoiceChange = { name -> readerViewModel.ttsController.setSystemVoice(name) },
                             onLanguageChange = { tag -> readerViewModel.ttsController.setLanguageTag(tag) },
                             onSleepTimer = { mins, stopEnd -> readerViewModel.ttsController.setSleepTimer(mins, stopEnd) },
                             onClose = { readerViewModel.ttsController.stop(hideBar = true) }
@@ -410,9 +457,21 @@ fun ReaderScreen(
                             ) {
                                 HudToolButton(
                                     icon = Icons.AutoMirrored.Rounded.FormatListBulleted,
-                                    label = "Оглавление",
+                                    label = "Главы",
                                     tag = "reader_toc_button",
                                     onClick = { hudVisible = false; showTocSheet = true }
+                                )
+                                HudToolButton(
+                                    icon = Icons.Rounded.Translate,
+                                    label = "Перевод",
+                                    tag = "reader_translate_button",
+                                    onClick = { hudVisible = false; showTranslationSheet = true }
+                                )
+                                HudToolButton(
+                                    icon = Icons.Rounded.Groups,
+                                    label = "Герои",
+                                    tag = "reader_handbook_button",
+                                    onClick = { hudVisible = false; showHandbookSheet = true }
                                 )
                                 HudToolButton(
                                     icon = Icons.Rounded.RecordVoiceOver,
@@ -425,7 +484,7 @@ fun ReaderScreen(
                                 )
                                 HudToolButton(
                                     icon = Icons.Rounded.TextFields,
-                                    label = "Вид (Aa)",
+                                    label = "Aa",
                                     tag = "reader_typography_button",
                                     onClick = { hudVisible = false; showTypographySheet = true }
                                 )
@@ -459,7 +518,7 @@ fun ReaderScreen(
                 if (showAiSheet) {
                     AiCompanionSheet(
                         bookTitle = parsed.title,
-                        chapterTitle = activeChapter.title,
+                        chapterTitle = displayChapterTitle,
                         messages = aiMessages,
                         streamState = aiStreamState,
                         onSendPrompt = { display, full -> readerViewModel.sendAiMessage(display, full) },
@@ -468,21 +527,60 @@ fun ReaderScreen(
                     )
                 }
 
+                if (showTranslationSheet) {
+                    TranslationAndGlossarySheet(
+                        parsedBook = parsed,
+                        currentChapterIndex = currentChapterIndex,
+                        companionData = companionData,
+                        progress = translationProgress,
+                        onSelectDisplayMode = { readerViewModel.setDisplayMode(it) },
+                        onSelectStyle = { readerViewModel.setTranslationStyle(it) },
+                        onTranslateCurrent = { readerViewModel.translateCurrentChapter() },
+                        onTranslateAll = { readerViewModel.translateEntireBook() },
+                        onPause = { readerViewModel.pauseTranslation() },
+                        onClearAll = { readerViewModel.clearTranslations() },
+                        onAddGlossary = { orig, trans, cat, note ->
+                            readerViewModel.addManualGlossaryEntry(orig, trans, cat, note)
+                        },
+                        onUpdateGlossary = { readerViewModel.updateGlossaryEntry(it) },
+                        onDeleteGlossary = { readerViewModel.deleteGlossaryEntry(it) },
+                        onJumpToChapter = { ch -> readerViewModel.navigateTo(ch, 0) },
+                        onDismiss = { showTranslationSheet = false }
+                    )
+                }
+
+                if (showHandbookSheet) {
+                    HandbookSheet(
+                        currentChapterIndex = currentChapterIndex,
+                        companionData = companionData,
+                        loading = handbookLoading,
+                        errorMessage = handbookError,
+                        onRefresh = { readerViewModel.refreshHandbook() },
+                        onJumpToChapter = { ch -> readerViewModel.navigateTo(ch, 0) },
+                        onDismiss = { showHandbookSheet = false }
+                    )
+                }
+
                 selectedBlock?.let { (chIdx, block) ->
+                    val displayedBlockText = if (companionData.displayMode == TextDisplayMode.TRANSLATED) {
+                        companionData.translations[chIdx]?.blocks?.get(block.index) ?: block.text
+                    } else {
+                        block.text
+                    }
                     SelectionActionSheet(
-                        paragraphText = block.text,
+                        paragraphText = displayedBlockText,
                         paragraphIndex = block.index,
                         targetLanguage = settings.targetLanguage,
                         lookupState = lookupState,
                         explainState = explainState,
                         onLookup = { frag ->
-                            readerViewModel.lookupSelection(frag, block.text, settings.targetLanguage)
+                            readerViewModel.lookupSelection(frag, displayedBlockText, settings.targetLanguage)
                         },
                         onExplain = { frag ->
-                            readerViewModel.explainSelection(frag, block.text)
+                            readerViewModel.explainSelection(frag, displayedBlockText)
                         },
                         onSaveWord = { card ->
-                            readerViewModel.saveWordToVocabulary(card, block.text)
+                            readerViewModel.saveWordToVocabulary(card, displayedBlockText)
                         },
                         onSaveHighlight = { quote, note, color ->
                             readerViewModel.saveHighlight(chIdx, block.index, quote, note, color)
@@ -521,12 +619,12 @@ private fun HudToolButton(
         modifier = Modifier
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .padding(horizontal = 8.dp, vertical = 8.dp)
             .testTag(tag)
     ) {
         Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp))
         Spacer(Modifier.height(3.dp))
-        Text(label, style = MaterialTheme.typography.labelSmall)
+        Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
     }
 }
 
@@ -539,6 +637,8 @@ private fun PagedTextReader(
     settings: ReaderSettings,
     isDark: Boolean,
     bookAnnotations: List<AnnotationRecord>,
+    displayMode: TextDisplayMode,
+    translations: Map<Int, TranslatedChapter>,
     onChapterChanged: (Int) -> Unit,
     onParagraphVisible: (Int) -> Unit,
     onTapCenter: () -> Unit,
@@ -571,6 +671,8 @@ private fun PagedTextReader(
             settings = settings,
             isDark = isDark,
             annotations = bookAnnotations.filter { it.chapterIndex.toInt() == chapter.index },
+            displayMode = displayMode,
+            chapterTranslation = translations[chapter.index],
             onParagraphVisible = { idx ->
                 if (page == pagerState.currentPage) onParagraphVisible(idx)
             },
@@ -588,6 +690,8 @@ private fun ContinuousChapterReader(
     settings: ReaderSettings,
     isDark: Boolean,
     annotations: List<AnnotationRecord>,
+    displayMode: TextDisplayMode,
+    chapterTranslation: TranslatedChapter?,
     onParagraphVisible: (Int) -> Unit,
     onTapCenter: () -> Unit,
     onBlockClick: (TextBlock) -> Unit
@@ -644,6 +748,14 @@ private fun ContinuousChapterReader(
                     else -> androidx.compose.ui.graphics.Color.Transparent
                 }
 
+                val translatedText = chapterTranslation?.blocks?.get(block.index)?.takeIf { it.isNotBlank() }
+                val primaryText = when (displayMode) {
+                    TextDisplayMode.ORIGINAL -> block.text
+                    TextDisplayMode.TRANSLATED -> translatedText ?: block.text
+                    TextDisplayMode.BILINGUAL -> translatedText ?: block.text
+                }
+                val showBilingualOriginal = displayMode == TextDisplayMode.BILINGUAL && translatedText != null
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -652,74 +764,87 @@ private fun ContinuousChapterReader(
                         .clickable { onBlockClick(block) }
                         .padding(horizontal = if (isTtsActive || matchingHighlight != null) 8.dp else 0.dp, vertical = 2.dp)
                 ) {
-                    when (block.kind) {
-                        BlockKind.HEADING -> Text(
-                            text = block.text,
-                            fontFamily = fontFamily,
-                            fontSize = (fontSizeInt + 8).sp,
-                            lineHeight = ((fontSizeInt + 8) * 1.25f).sp,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            modifier = Modifier.padding(top = 10.dp, bottom = 6.dp)
-                        )
-                        BlockKind.SUBHEADING -> Text(
-                            text = block.text,
-                            fontFamily = fontFamily,
-                            fontSize = (fontSizeInt + 3).sp,
-                            lineHeight = ((fontSizeInt + 3) * 1.32f).sp,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
-                        )
-                        BlockKind.QUOTE, BlockKind.EPIGRAPH -> Text(
-                            text = block.text,
-                            fontFamily = fontFamily,
-                            fontSize = (fontSizeInt - 1).coerceAtLeast(12).sp,
-                            lineHeight = bodyLineHeight,
-                            fontStyle = FontStyle.Italic,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .drawBehind {
-                                    drawLine(
-                                        color = accentColor.copy(alpha = 0.65f),
-                                        start = Offset(0f, 4f),
-                                        end = Offset(0f, size.height - 4f),
-                                        strokeWidth = 6f
-                                    )
-                                }
-                                .padding(start = 14.dp, top = 4.dp, bottom = 4.dp)
-                        )
-                        BlockKind.POEM -> Text(
-                            text = block.text,
-                            fontFamily = fontFamily,
-                            fontSize = bodyFontSize,
-                            lineHeight = bodyLineHeight,
-                            fontStyle = FontStyle.Italic,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            modifier = Modifier.padding(start = 16.dp)
-                        )
-                        BlockKind.CODE -> Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (showBilingualOriginal) {
                             Text(
                                 text = block.text,
-                                fontFamily = JetBrainsMonoFontFamily,
+                                fontFamily = fontFamily,
                                 fontSize = (fontSizeInt - 3).coerceAtLeast(11).sp,
-                                lineHeight = (fontSizeInt + 2).sp,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.padding(12.dp)
+                                lineHeight = ((fontSizeInt - 3).coerceAtLeast(11) * 1.4f).sp,
+                                fontStyle = FontStyle.Italic,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                modifier = Modifier.padding(bottom = 3.dp)
                             )
                         }
-                        BlockKind.PARAGRAPH -> Text(
-                            text = block.text,
-                            fontFamily = fontFamily,
-                            fontSize = bodyFontSize,
-                            lineHeight = bodyLineHeight,
-                            textAlign = textAlign,
-                            color = MaterialTheme.colorScheme.onBackground
-                        )
+                        when (block.kind) {
+                            BlockKind.HEADING -> Text(
+                                text = primaryText,
+                                fontFamily = fontFamily,
+                                fontSize = (fontSizeInt + 8).sp,
+                                lineHeight = ((fontSizeInt + 8) * 1.25f).sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.padding(top = 10.dp, bottom = 6.dp)
+                            )
+                            BlockKind.SUBHEADING -> Text(
+                                text = primaryText,
+                                fontFamily = fontFamily,
+                                fontSize = (fontSizeInt + 3).sp,
+                                lineHeight = ((fontSizeInt + 3) * 1.32f).sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
+                            )
+                            BlockKind.QUOTE, BlockKind.EPIGRAPH -> Text(
+                                text = primaryText,
+                                fontFamily = fontFamily,
+                                fontSize = (fontSizeInt - 1).coerceAtLeast(12).sp,
+                                lineHeight = bodyLineHeight,
+                                fontStyle = FontStyle.Italic,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .drawBehind {
+                                        drawLine(
+                                            color = accentColor.copy(alpha = 0.65f),
+                                            start = Offset(0f, 4f),
+                                            end = Offset(0f, size.height - 4f),
+                                            strokeWidth = 6f
+                                        )
+                                    }
+                                    .padding(start = 14.dp, top = 4.dp, bottom = 4.dp)
+                            )
+                            BlockKind.POEM -> Text(
+                                text = primaryText,
+                                fontFamily = fontFamily,
+                                fontSize = bodyFontSize,
+                                lineHeight = bodyLineHeight,
+                                fontStyle = FontStyle.Italic,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.padding(start = 16.dp)
+                            )
+                            BlockKind.CODE -> Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = primaryText,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = (fontSizeInt - 3).coerceAtLeast(11).sp,
+                                    lineHeight = (fontSizeInt + 2).sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                            BlockKind.PARAGRAPH -> Text(
+                                text = primaryText,
+                                fontFamily = fontFamily,
+                                fontSize = bodyFontSize,
+                                lineHeight = bodyLineHeight,
+                                textAlign = textAlign,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                        }
                     }
                 }
             }

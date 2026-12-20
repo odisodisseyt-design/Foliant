@@ -81,7 +81,11 @@ import com.example.data.PageMode
 import com.example.data.ParsedBook
 import com.example.data.ReaderFont
 import com.example.data.ReaderSettings
+import com.example.data.GEMINI_TTS_VOICES
 import com.example.data.ReaderTheme
+import com.example.data.TtsEngineMode
+import com.example.data.TtsPausePreset
+import com.example.data.TtsVoiceStyle
 import com.example.engine.TtsUiState
 import com.example.ui.state.AiStreamState
 import com.example.ui.state.DictionaryCardResult
@@ -954,7 +958,7 @@ fun AiCompanionSheet(
     }
 }
 
-// --- 5. TTS Mini-Player Bar ---
+// --- 5. Dual-Mode Russian TTS Mini-Player Bar ---
 
 @Composable
 fun TtsMiniPlayerBar(
@@ -964,6 +968,12 @@ fun TtsMiniPlayerBar(
     onNext: () -> Unit,
     onSpeedChange: (Float) -> Unit,
     onPitchChange: (Float) -> Unit,
+    onEngineModeChange: (TtsEngineMode) -> Unit,
+    onGeminiVoiceChange: (String) -> Unit,
+    onGeminiStyleChange: (TtsVoiceStyle) -> Unit,
+    onPausePresetChange: (TtsPausePreset) -> Unit,
+    onExpressiveChange: (Boolean) -> Unit,
+    onSystemVoiceChange: (String) -> Unit,
     onLanguageChange: (String) -> Unit,
     onSleepTimer: (minutes: Int?, stopAtChapterEnd: Boolean) -> Unit,
     onClose: () -> Unit,
@@ -986,11 +996,18 @@ fun TtsMiniPlayerBar(
                     Icon(Icons.Rounded.SkipPrevious, contentDescription = "Предыдущий абзац")
                 }
                 IconButton(onClick = onTogglePlayPause) {
-                    Icon(
-                        imageVector = if (ttsState.speaking) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (ttsState.speaking) "Пауза" else "Озвучить",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
+                    if (ttsState.buffering) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (ttsState.speaking) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (ttsState.speaking) "Пауза" else "Озвучить",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
                 IconButton(onClick = onNext) {
                     Icon(Icons.Rounded.SkipNext, contentDescription = "Следующий абзац")
@@ -1001,17 +1018,26 @@ fun TtsMiniPlayerBar(
                         .clickable { expanded = !expanded }
                         .padding(horizontal = 6.dp)
                 ) {
-                    Text(
-                        text = String.format("Озвучка • %.2f×", ttsState.speed),
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    val timerLabel = when {
-                        ttsState.stopAtChapterEnd -> "Стоп в конце главы"
-                        ttsState.sleepRemainingSeconds != null -> "Сон: ${ttsState.sleepRemainingSeconds / 60}:${(ttsState.sleepRemainingSeconds % 60).toString().padStart(2, '0')}"
-                        else -> if (expanded) "Скрыть настройки" else "Настроить скорость и сон"
+                    val engineBadge = if (ttsState.engineMode == TtsEngineMode.NEURAL_GEMINI) {
+                        "Нейро • ${ttsState.geminiVoiceName}"
+                    } else {
+                        "Офлайн ru"
                     }
                     Text(
-                        text = ttsState.errorMessage ?: timerLabel,
+                        text = String.format("%s • %.2f×", engineBadge, ttsState.speed),
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val statusLabel = when {
+                        ttsState.errorMessage != null -> ttsState.errorMessage
+                        ttsState.buffering -> "Синтез живой речи…"
+                        ttsState.stopAtChapterEnd -> "Стоп в конце главы"
+                        ttsState.sleepRemainingSeconds != null -> "Сон: ${ttsState.sleepRemainingSeconds / 60}:${(ttsState.sleepRemainingSeconds % 60).toString().padStart(2, '0')}"
+                        else -> if (expanded) "Скрыть настройки" else "Голос, паузы и таймер"
+                    }
+                    Text(
+                        text = statusLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = if (ttsState.errorMessage != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -1019,79 +1045,182 @@ fun TtsMiniPlayerBar(
                     )
                 }
                 IconButton(onClick = { expanded = !expanded }) {
-                    Icon(Icons.Rounded.Timer, contentDescription = "Скорость и таймер")
+                    Icon(Icons.Rounded.Timer, contentDescription = "Настройки озвучки")
                 }
                 IconButton(onClick = onClose) {
                     Icon(Icons.Rounded.Close, contentDescription = "Закрыть плеер")
                 }
             }
 
+            if (ttsState.neuralFallbackSuggested) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    FilterChip(
+                        selected = false,
+                        onClick = { onEngineModeChange(TtsEngineMode.SYSTEM_OFFLINE) },
+                        label = { Text("Перейти на офлайн TTS") }
+                    )
+                }
+            }
+
             if (expanded) {
                 HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
-                val speedPresets = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(speedPresets) { sp ->
-                        FilterChip(
-                            selected = kotlin.math.abs(ttsState.speed - sp) < 0.05f,
-                            onClick = { onSpeedChange(sp) },
-                            label = { Text("${sp}×") }
-                        )
-                    }
-                }
-                SliderSettingRow(
-                    label = "Точная скорость",
-                    valueText = String.format("%.2f×", ttsState.speed),
-                    value = ttsState.speed,
-                    range = 0.5f..2.5f,
-                    onValueChange = onSpeedChange
-                )
-                SliderSettingRow(
-                    label = "Тембр (высота голоса)",
-                    valueText = String.format("%.2f", ttsState.pitch),
-                    value = ttsState.pitch,
-                    range = 0.7f..1.5f,
-                    onValueChange = onPitchChange
-                )
-                Text("Таймер сна", style = MaterialTheme.typography.labelMedium)
-                Spacer(Modifier.height(4.dp))
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    item {
-                        FilterChip(
-                            selected = ttsState.sleepTimerMinutes == null && !ttsState.stopAtChapterEnd,
-                            onClick = { onSleepTimer(null, false) },
-                            label = { Text("Выкл") }
-                        )
-                    }
-                    items(listOf(15, 30, 45, 60)) { mins ->
-                        FilterChip(
-                            selected = ttsState.sleepTimerMinutes == mins,
-                            onClick = { onSleepTimer(mins, false) },
-                            label = { Text("$mins мин") }
-                        )
-                    }
-                    item {
-                        FilterChip(
-                            selected = ttsState.stopAtChapterEnd,
-                            onClick = { onSleepTimer(null, true) },
-                            label = { Text("До конца главы") }
-                        )
-                    }
-                }
-                if (ttsState.availableLanguages.size > 1) {
-                    Spacer(Modifier.height(6.dp))
-                    Text("Язык голоса", style = MaterialTheme.typography.labelMedium)
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(ttsState.availableLanguages.take(10)) { tag ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Режим озвучки", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TtsEngineMode.entries.forEach { mode ->
                             FilterChip(
-                                selected = ttsState.selectedLanguageTag == tag,
-                                onClick = { onLanguageChange(tag) },
-                                label = { Text(tag) }
+                                selected = ttsState.engineMode == mode,
+                                onClick = { onEngineModeChange(mode) },
+                                label = { Text(mode.label) },
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }
-                }
-                TextButton(onClick = { expanded = false }, modifier = Modifier.align(Alignment.End)) {
-                    Text("Свернуть")
+
+                    if (ttsState.engineMode == TtsEngineMode.NEURAL_GEMINI) {
+                        Text("Студийный голос Gemini", style = MaterialTheme.typography.labelMedium)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(GEMINI_TTS_VOICES) { voice ->
+                                FilterChip(
+                                    selected = ttsState.geminiVoiceName == voice.id,
+                                    onClick = { onGeminiVoiceChange(voice.id) },
+                                    label = { Text("${voice.label} (${voice.hint})") }
+                                )
+                            }
+                        }
+                        Text("Манера чтения", style = MaterialTheme.typography.labelMedium)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(TtsVoiceStyle.entries) { style ->
+                                FilterChip(
+                                    selected = ttsState.geminiVoiceStyle == style,
+                                    onClick = { onGeminiStyleChange(style) },
+                                    label = { Text(style.label) }
+                                )
+                            }
+                        }
+                    } else {
+                        if (ttsState.availableSystemVoices.isNotEmpty()) {
+                            Text("Русский голос на устройстве", style = MaterialTheme.typography.labelMedium)
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(ttsState.availableSystemVoices) { voice ->
+                                    FilterChip(
+                                        selected = ttsState.selectedVoiceName == voice.name,
+                                        onClick = { onSystemVoiceChange(voice.name) },
+                                        label = { Text(voice.displayLabel) }
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Выразительная интонация (? ! …)", style = MaterialTheme.typography.bodySmall)
+                            Switch(
+                                checked = ttsState.expressiveIntonation,
+                                onCheckedChange = onExpressiveChange
+                            )
+                        }
+                    }
+
+                    Text("Паузы на запятых и точках", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TtsPausePreset.entries.forEach { preset ->
+                            FilterChip(
+                                selected = ttsState.pausePreset == preset,
+                                onClick = { onPausePresetChange(preset) },
+                                label = { Text(preset.label) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    val speedPresets = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(speedPresets) { sp ->
+                            FilterChip(
+                                selected = kotlin.math.abs(ttsState.speed - sp) < 0.05f,
+                                onClick = { onSpeedChange(sp) },
+                                label = { Text("${sp}×") }
+                            )
+                        }
+                    }
+                    SliderSettingRow(
+                        label = "Точная скорость",
+                        valueText = String.format("%.2f×", ttsState.speed),
+                        value = ttsState.speed,
+                        range = 0.5f..2.5f,
+                        onValueChange = onSpeedChange
+                    )
+                    SliderSettingRow(
+                        label = "Тембр (высота голоса)",
+                        valueText = String.format("%.2f", ttsState.pitch),
+                        value = ttsState.pitch,
+                        range = 0.7f..1.5f,
+                        onValueChange = onPitchChange
+                    )
+                    Text("Таймер сна", style = MaterialTheme.typography.labelMedium)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            FilterChip(
+                                selected = ttsState.sleepTimerMinutes == null && !ttsState.stopAtChapterEnd,
+                                onClick = { onSleepTimer(null, false) },
+                                label = { Text("Выкл") }
+                            )
+                        }
+                        items(listOf(15, 30, 45, 60)) { mins ->
+                            FilterChip(
+                                selected = ttsState.sleepTimerMinutes == mins,
+                                onClick = { onSleepTimer(mins, false) },
+                                label = { Text("$mins мин") }
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = ttsState.stopAtChapterEnd,
+                                onClick = { onSleepTimer(null, true) },
+                                label = { Text("До конца главы") }
+                            )
+                        }
+                    }
+                    if (ttsState.engineMode == TtsEngineMode.SYSTEM_OFFLINE && ttsState.availableLanguages.size > 1) {
+                        Text("Язык голоса", style = MaterialTheme.typography.labelMedium)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(ttsState.availableLanguages.take(10)) { tag ->
+                                FilterChip(
+                                    selected = ttsState.selectedLanguageTag == tag,
+                                    onClick = { onLanguageChange(tag) },
+                                    label = { Text(tag) }
+                                )
+                            }
+                        }
+                    }
+                    TextButton(
+                        onClick = { expanded = false },
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .heightIn(min = 48.dp)
+                    ) {
+                        Text("Свернуть")
+                    }
                 }
             }
         }

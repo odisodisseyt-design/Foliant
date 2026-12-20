@@ -50,6 +50,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.AiAssistantRepository
+import com.example.data.AiCompanionService
+import com.example.data.BookCompanionStore
 import com.example.data.BookRecord
 import com.example.data.FoliantDataSource
 import com.example.data.GeminiSettingsStore
@@ -85,9 +87,18 @@ fun FoliantAppRoot() {
 
     val repository: FoliantDataSource = remember(context) { LocalFoliantRepository(context) }
     val geminiSettingsStore = remember(context) { GeminiSettingsStore(context) }
+    val companionStore = remember(context) { BookCompanionStore(context) }
     val aiRepository = remember(geminiSettingsStore) { AiAssistantRepository(geminiSettingsStore) }
+    val companionService = remember(geminiSettingsStore) { AiCompanionService(geminiSettingsStore) }
     val bookStorage = remember(context) { BookStorage(context) }
-    val ttsController = remember(context) { TtsController(context) }
+    val ttsController = remember(context, geminiSettingsStore, companionService, companionStore) {
+        TtsController(
+            context = context,
+            settingsStore = geminiSettingsStore,
+            companionService = companionService,
+            companionStore = companionStore
+        )
+    }
 
     DisposableEffect(ttsController) {
         onDispose { ttsController.release() }
@@ -141,6 +152,8 @@ fun FoliantAppRoot() {
                                 book = book,
                                 repository = repository,
                                 aiRepository = aiRepository,
+                                companionService = companionService,
+                                companionStore = companionStore,
                                 bookStorage = bookStorage,
                                 ttsController = ttsController
                             )
@@ -197,6 +210,7 @@ fun FoliantAppRoot() {
                                         activeTab = activeTab,
                                         mainViewModel = mainViewModel,
                                         geminiSettingsStore = geminiSettingsStore,
+                                        companionStore = companionStore,
                                         onOpenBook = { openedBook = it }
                                     )
                                 }
@@ -239,6 +253,7 @@ fun FoliantAppRoot() {
                                     activeTab = activeTab,
                                     mainViewModel = mainViewModel,
                                     geminiSettingsStore = geminiSettingsStore,
+                                    companionStore = companionStore,
                                     onOpenBook = { openedBook = it }
                                 )
                             }
@@ -255,6 +270,7 @@ private fun HomeTabContent(
     activeTab: HomeTab,
     mainViewModel: MainViewModel,
     geminiSettingsStore: GeminiSettingsStore,
+    companionStore: BookCompanionStore,
     onOpenBook: (BookRecord) -> Unit
 ) {
     when (activeTab) {
@@ -276,7 +292,8 @@ private fun HomeTabContent(
         )
         HomeTab.PROFILE -> ProfileScreen(
             viewModel = mainViewModel,
-            geminiSettingsStore = geminiSettingsStore
+            geminiSettingsStore = geminiSettingsStore,
+            companionStore = companionStore
         )
     }
 }

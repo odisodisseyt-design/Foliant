@@ -60,6 +60,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.BookCompanionStore
 import com.example.data.GeminiSettingsStore
 import com.example.data.ReaderFont
 import com.example.data.ReaderTheme
@@ -77,11 +78,13 @@ private val TRANSLATION_LANGS = listOf("Русский", "English", "Deutsch", "
 fun ProfileScreen(
     viewModel: MainViewModel,
     geminiSettingsStore: GeminiSettingsStore,
+    companionStore: BookCompanionStore? = null,
     modifier: Modifier = Modifier
 ) {
     val settings by viewModel.settingsState.collectAsState()
     val storageBytes by viewModel.localStorageBytes.collectAsState()
     val geminiConfig by geminiSettingsStore.config.collectAsState()
+    var ttsCacheBytes by remember { mutableStateOf(companionStore?.calculateTtsCacheBytes() ?: 0L) }
 
     var apiKeyDraft by remember { mutableStateOf(geminiConfig.apiKey) }
     var showApiKey by remember { mutableStateOf(false) }
@@ -539,13 +542,17 @@ fun ProfileScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Локальное хранилище книг", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "Занято на устройстве: ${formatFileSize(storageBytes)}",
+                            text = "Книги: ${formatFileSize(storageBytes)} • аудио-кэш TTS: ${formatFileSize(ttsCacheBytes)}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     OutlinedButton(
-                        onClick = { viewModel.clearTempCache() },
+                        onClick = {
+                            companionStore?.clearTtsCache()
+                            ttsCacheBytes = 0L
+                            viewModel.clearTempCache()
+                        },
                         modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Icon(Icons.Rounded.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))

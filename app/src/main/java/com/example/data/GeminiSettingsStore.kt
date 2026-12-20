@@ -14,9 +14,8 @@ data class GeminiConfig(
 }
 
 /**
- * Stores the user-supplied Gemini API key and model preferences privately on-device.
- * The preference file (`foliant_ai_settings.xml`) is excluded from Auto Backup and
- * device transfer rules so the key never leaves the device except in API requests.
+ * Stores the user-supplied Gemini API key, model preferences, and Russian TTS settings
+ * privately on-device. Excluded from Auto Backup and device transfer rules.
  */
 class GeminiSettingsStore(context: Context) {
 
@@ -28,7 +27,12 @@ class GeminiSettingsStore(context: Context) {
     private val _config = MutableStateFlow(readConfig())
     val config: StateFlow<GeminiConfig> = _config.asStateFlow()
 
+    private val _ttsSettings = MutableStateFlow(readTtsSettings())
+    val ttsSettings: StateFlow<TtsSettingsData> = _ttsSettings.asStateFlow()
+
     fun getConfig(): GeminiConfig = _config.value
+
+    fun getTtsSettings(): TtsSettingsData = _ttsSettings.value
 
     fun saveApiKey(rawKey: String) {
         val cleaned = rawKey.trim()
@@ -59,6 +63,23 @@ class GeminiSettingsStore(context: Context) {
         _config.value = readConfig()
     }
 
+    fun updateTtsSettings(transform: (TtsSettingsData) -> TtsSettingsData) {
+        val next = transform(_ttsSettings.value)
+        prefs.edit()
+            .putString(KEY_TTS_ENGINE, next.engineMode.name)
+            .putString(KEY_TTS_GEMINI_VOICE, next.geminiVoiceName.ifBlank { "Kore" })
+            .putString(KEY_TTS_GEMINI_STYLE, next.geminiVoiceStyle.name)
+            .putString(KEY_TTS_GEMINI_MODEL, next.geminiTtsModel.ifBlank { DEFAULT_GEMINI_TTS_MODEL })
+            .putString(KEY_TTS_PAUSE_PRESET, next.pausePreset.name)
+            .putBoolean(KEY_TTS_EXPRESSIVE, next.expressiveIntonation)
+            .apply {
+                if (next.systemVoiceName.isNullOrBlank()) remove(KEY_TTS_SYSTEM_VOICE)
+                else putString(KEY_TTS_SYSTEM_VOICE, next.systemVoiceName)
+            }
+            .apply()
+        _ttsSettings.value = readTtsSettings()
+    }
+
     private fun readConfig(): GeminiConfig {
         val key = prefs.getString(KEY_API_KEY, "").orEmpty().trim()
         val primary = prefs.getString(KEY_PRIMARY_MODEL, DEFAULT_PRIMARY_MODEL)
@@ -72,6 +93,18 @@ class GeminiSettingsStore(context: Context) {
         )
     }
 
+    private fun readTtsSettings(): TtsSettingsData {
+        return TtsSettingsData(
+            engineMode = TtsEngineMode.fromRaw(prefs.getString(KEY_TTS_ENGINE, TtsEngineMode.SYSTEM_OFFLINE.name).orEmpty()),
+            geminiVoiceName = prefs.getString(KEY_TTS_GEMINI_VOICE, "Kore").orEmpty().ifBlank { "Kore" },
+            geminiVoiceStyle = TtsVoiceStyle.fromRaw(prefs.getString(KEY_TTS_GEMINI_STYLE, TtsVoiceStyle.CALM_NARRATOR.name).orEmpty()),
+            geminiTtsModel = prefs.getString(KEY_TTS_GEMINI_MODEL, DEFAULT_GEMINI_TTS_MODEL).orEmpty().ifBlank { DEFAULT_GEMINI_TTS_MODEL },
+            pausePreset = TtsPausePreset.fromRaw(prefs.getString(KEY_TTS_PAUSE_PRESET, TtsPausePreset.NATURAL.name).orEmpty()),
+            expressiveIntonation = prefs.getBoolean(KEY_TTS_EXPRESSIVE, true),
+            systemVoiceName = prefs.getString(KEY_TTS_SYSTEM_VOICE, null)?.takeIf { it.isNotBlank() }
+        )
+    }
+
     companion object {
         const val PREFS_NAME = "foliant_ai_settings"
         const val DEFAULT_PRIMARY_MODEL = "gemini-3.8-flash"
@@ -80,5 +113,13 @@ class GeminiSettingsStore(context: Context) {
         private const val KEY_API_KEY = "gemini_api_key"
         private const val KEY_PRIMARY_MODEL = "gemini_primary_model"
         private const val KEY_FALLBACK_MODEL = "gemini_fallback_model"
+
+        private const val KEY_TTS_ENGINE = "tts_engine_mode"
+        private const val KEY_TTS_GEMINI_VOICE = "tts_gemini_voice"
+        private const val KEY_TTS_GEMINI_STYLE = "tts_gemini_style"
+        private const val KEY_TTS_GEMINI_MODEL = "tts_gemini_model"
+        private const val KEY_TTS_PAUSE_PRESET = "tts_pause_preset"
+        private const val KEY_TTS_EXPRESSIVE = "tts_expressive_intonation"
+        private const val KEY_TTS_SYSTEM_VOICE = "tts_system_voice"
     }
 }
