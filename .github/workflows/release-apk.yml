@@ -32,7 +32,12 @@ jobs:
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: |
+            platform-tools
+            platforms;android-37.0
+            build-tools;37.0.0
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -43,20 +48,21 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          sed -i 's/\r$//' gradlew
           chmod +x gradlew
           mkdir -p release-out
 
           if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "Building signed release APK..."
-            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
-            ./gradlew :app:assembleRelease --no-daemon
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > my-upload-key.jks
+            ./gradlew :app:assembleRelease --no-daemon --stacktrace
             cp app/build/outputs/apk/release/app-release.apk release-out/foliant-release.apk
             echo "APK_PATH=release-out/foliant-release.apk" >> "$GITHUB_ENV"
             echo "BUILD_KIND=release" >> "$GITHUB_ENV"
           else
             echo "Building debug-signed APK (uses project keystore for Google Sign-In)..."
             if [ -f debug.keystore.base64 ]; then
-              base64 --decode debug.keystore.base64 > debug.keystore
+              tr -d ' \t\r\n' < debug.keystore.base64 | base64 --decode > debug.keystore
             else
               keytool -genkeypair -v \
                 -keystore debug.keystore \
@@ -68,7 +74,7 @@ jobs:
                 -keypass android \
                 -dname "CN=Android Debug,O=Android,C=US"
             fi
-            ./gradlew :app:assembleDebug --no-daemon
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace
             cp app/build/outputs/apk/debug/app-debug.apk release-out/foliant.apk
             echo "APK_PATH=release-out/foliant.apk" >> "$GITHUB_ENV"
             echo "BUILD_KIND=debug" >> "$GITHUB_ENV"
@@ -100,9 +106,12 @@ jobs:
           if-no-files-found: error
 
       - name: Publish APK to GitHub Releases
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: ${{ steps.meta.outputs.name }}
           generate_release_notes: true
           make_latest: ${{ steps.meta.outputs.make_latest }}
