@@ -20,7 +20,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,15 +52,24 @@ fun BookCoverArt(
     coverFile: File?,
     modifier: Modifier = Modifier
 ) {
-    val coverBitmap = produceState<ImageBitmap?>(initialValue = null, key1 = coverFile?.absolutePath) {
-        value = if (coverFile != null && coverFile.exists()) {
+    val coverPath = coverFile?.absolutePath
+    var coverBitmap by remember(coverPath) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(coverPath) {
+        coverBitmap = if (coverPath != null) {
             withContext(Dispatchers.IO) {
-                runCatching {
-                    BitmapFactory.decodeFile(coverFile.absolutePath)?.asImageBitmap()
-                }.getOrNull()
+                val file = File(coverPath)
+                if (file.exists()) {
+                    runCatching {
+                        BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
+                    }.getOrNull()
+                } else {
+                    null
+                }
             }
-        } else null
-    }.value
+        } else {
+            null
+        }
+    }
 
     val paletteIndex = abs(book.title.hashCode()) % BookCoverPalettes.size
     val (bgColor, fgColor) = BookCoverPalettes[paletteIndex]
@@ -70,9 +83,10 @@ fun BookCoverArt(
             .background(bgColor)
             .border(0.5.dp, Color.Black.copy(alpha = 0.14f), shape)
     ) {
-        if (coverBitmap != null) {
+        val bitmap = coverBitmap
+        if (bitmap != null) {
             Image(
-                bitmap = coverBitmap,
+                bitmap = bitmap,
                 contentDescription = "Обложка книги ${book.title}",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
