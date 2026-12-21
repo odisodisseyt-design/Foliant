@@ -6,15 +6,29 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 data class GeminiConfig(
+    val provider: AiProvider = AiProvider.GEMINI,
     val apiKey: String = "",
     val primaryModel: String = GeminiSettingsStore.DEFAULT_PRIMARY_MODEL,
-    val fallbackModel: String = GeminiSettingsStore.DEFAULT_FALLBACK_MODEL
+    val fallbackModel: String = GeminiSettingsStore.DEFAULT_FALLBACK_MODEL,
+    val customBaseUrl: String = "",
+    val configuredProviders: Set<AiProvider> = emptySet()
 ) {
-    val isConfigured: Boolean get() = apiKey.isNotBlank()
+    val effectiveBaseUrl: String
+        get() = if (provider == AiProvider.CUSTOM) customBaseUrl.trim() else provider.defaultBaseUrl
+
+    val isConfigured: Boolean
+        get() = if (provider == AiProvider.CUSTOM) {
+            primaryModel.isNotBlank() &&
+                effectiveBaseUrl.isNotBlank() &&
+                (apiKey.isNotBlank() || isLocalHttpEndpoint(effectiveBaseUrl))
+        } else {
+            apiKey.isNotBlank()
+        }
 }
 
 /**
- * Stores the user-supplied Gemini API key, model preferences, and Russian TTS settings
+ * Stores user-supplied AI provider credentials (Gemini, OpenRouter, OpenAI, NVIDIA NIM,
+ * DeepSeek, Groq, or any OpenAI-compatible server), model preferences, and Russian TTS settings
  * privately on-device. Excluded from Auto Backup and device transfer rules.
  */
 class GeminiSettingsStore(context: Context) {
@@ -32,33 +46,56 @@ class GeminiSettingsStore(context: Context) {
 
     fun getConfig(): GeminiConfig = _config.value
 
+    fun getConfigFor(provider: AiProvider): GeminiConfig = readConfigFor(provider)
+
+    /**
+     * Always returns the saved Gemini Developer API key (even when another provider is active
+     * for text chat/translation) so Gemini Neural TTS can continue to work.
+     */
+    fun getGeminiApiKey(): String = readApiKey(AiProvider.GEMINI)
+
     fun getTtsSettings(): TtsSettingsData = _ttsSettings.value
 
-    fun saveApiKey(rawKey: String) {
+    fun selectProvider(provider: AiProvider) {
+        prefs.edit().putString(KEY_ACTIVE_PROVIDER, provider.name).apply()
+        _config.value = readConfig()
+    }
+
+    fun saveApiKey(rawKey: String, provider: AiProvider = _config.value.provider) {
         val cleaned = rawKey.trim()
-        prefs.edit().putString(KEY_API_KEY, cleaned).apply()
+        prefs.edit().putString(apiKeyPrefKey(provider), cleaned).apply()
         _config.value = readConfig()
     }
 
-    fun clearApiKey() {
-        prefs.edit().remove(KEY_API_KEY).apply()
+    fun clearApiKey(provider: AiProvider = _config.value.provider) {
+        prefs.edit().remove(apiKeyPrefKey(provider)).apply()
         _config.value = readConfig()
     }
 
-    fun saveModels(primaryModel: String, fallbackModel: String) {
-        val primary = primaryModel.trim().ifBlank { DEFAULT_PRIMARY_MODEL }
-        val fallback = fallbackModel.trim().ifBlank { DEFAULT_FALLBACK_MODEL }
+    fun saveBaseUrl(rawUrl: String, provider: AiProvider = _config.value.provider) {
+        if (provider != AiProvider.CUSTOM) return
+        prefs.edit().putString(KEY_CUSTOM_BASE_URL, rawUrl.trim()).apply()
+        _config.value = readConfig()
+    }
+
+    fun saveModels(
+        primaryModel: String,
+        fallbackModel: String,
+        provider: AiProvider = _config.value.provider
+    ) {
+        val primary = primaryModel.trim().ifBlank { provider.defaultPrimaryModel }
+        val fallback = fallbackModel.trim().ifBlank { provider.defaultFallbackModel }
         prefs.edit()
-            .putString(KEY_PRIMARY_MODEL, primary)
-            .putString(KEY_FALLBACK_MODEL, fallback)
+            .putString(primaryModelPrefKey(provider), primary)
+            .putString(fallbackModelPrefKey(provider), fallback)
             .apply()
         _config.value = readConfig()
     }
 
-    fun resetModelsToDefault() {
+    fun resetModelsToDefault(provider: AiProvider = _config.value.provider) {
         prefs.edit()
-            .putString(KEY_PRIMARY_MODEL, DEFAULT_PRIMARY_MODEL)
-            .putString(KEY_FALLBACK_MODEL, DEFAULT_FALLBACK_MODEL)
+            .putString(primaryModelPrefKey(provider), provider.defaultPrimaryModel)
+            .putString(fallbackModelPrefKey(provider), provider.defaultFallbackModel)
             .apply()
         _config.value = readConfig()
     }
@@ -81,17 +118,53 @@ class GeminiSettingsStore(context: Context) {
     }
 
     private fun readConfig(): GeminiConfig {
-        val key = prefs.getString(KEY_API_KEY, "").orEmpty().trim()
-        val primary = prefs.getString(KEY_PRIMARY_MODEL, DEFAULT_PRIMARY_MODEL)
-            .orEmpty().trim().ifBlank { DEFAULT_PRIMARY_MODEL }
-        val fallback = prefs.getString(KEY_FALLBACK_MODEL, DEFAULT_FALLBACK_MODEL)
-            .orEmpty().trim().ifBlank { DEFAULT_FALLBACK_MODEL }
+        val provider = AiProvider.fromRaw(
+            prefs.getString(KEY_ACTIVE_PROVIDER, AiProvider.GEMINI.name).orEmpty()
+        )
+        return readConfigFor(provider)
+    }
+
+    private fun readConfigFor(provider: AiProvider): GeminiConfig {
+        val key = readApiKey(provider)
+        val primary = prefs.getString(primaryModelPrefKey(provider), provider.defaultPrimaryModel)
+            .orEmpty().trim().ifBlank { provider.defaultPrimaryModel }
+        val fallback = prefs.getString(fallbackModelPrefKey(provider), provider.defaultFallbackModel)
+            .orEmpty().trim().ifBlank { provider.defaultFallbackModel }
+        val baseUrl = if (provider == AiProvider.CUSTOM) {
+            prefs.getString(KEY_CUSTOM_BASE_URL, "").orEmpty().trim()
+        } else {
+            provider.defaultBaseUrl
+        }
+        val configured = AiProvider.entries.filter { p ->
+            if (p == AiProvider.CUSTOM) {
+                val u = prefs.getString(KEY_CUSTOM_BASE_URL, "").orEmpty().trim()
+                val m = prefs.getString(primaryModelPrefKey(p), "").orEmpty().trim()
+                m.isNotBlank() && u.isNotBlank() && (readApiKey(p).isNotBlank() || isLocalHttpEndpoint(u))
+            } else {
+                readApiKey(p).isNotBlank()
+            }
+        }.toSet()
         return GeminiConfig(
+            provider = provider,
             apiKey = key,
             primaryModel = primary,
-            fallbackModel = fallback
+            fallbackModel = fallback,
+            customBaseUrl = baseUrl,
+            configuredProviders = configured
         )
     }
+
+    private fun readApiKey(provider: AiProvider): String =
+        prefs.getString(apiKeyPrefKey(provider), "").orEmpty().trim()
+
+    private fun apiKeyPrefKey(provider: AiProvider): String =
+        if (provider == AiProvider.GEMINI) KEY_API_KEY else "ai_key_${provider.name.lowercase()}"
+
+    private fun primaryModelPrefKey(provider: AiProvider): String =
+        if (provider == AiProvider.GEMINI) KEY_PRIMARY_MODEL else "ai_primary_model_${provider.name.lowercase()}"
+
+    private fun fallbackModelPrefKey(provider: AiProvider): String =
+        if (provider == AiProvider.GEMINI) KEY_FALLBACK_MODEL else "ai_fallback_model_${provider.name.lowercase()}"
 
     private fun readTtsSettings(): TtsSettingsData {
         return TtsSettingsData(
@@ -110,6 +183,10 @@ class GeminiSettingsStore(context: Context) {
         const val DEFAULT_PRIMARY_MODEL = "gemini-3.8-flash"
         const val DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
+        private const val KEY_ACTIVE_PROVIDER = "ai_active_provider"
+        private const val KEY_CUSTOM_BASE_URL = "ai_custom_base_url"
+
+        // Preserved keys for seamless backward compatibility with existing Gemini settings
         private const val KEY_API_KEY = "gemini_api_key"
         private const val KEY_PRIMARY_MODEL = "gemini_primary_model"
         private const val KEY_FALLBACK_MODEL = "gemini_fallback_model"

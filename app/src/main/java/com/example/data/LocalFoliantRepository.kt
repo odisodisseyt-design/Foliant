@@ -280,6 +280,13 @@ class LocalFoliantRepository(context: Context) : FoliantDataSource {
         persistLocked()
     }
 
+    fun currentSnapshot(): LocalStoreSnapshot = LocalStoreSnapshot(
+        books = _books.value,
+        annotations = _annotations.value,
+        vocabulary = _vocabulary.value,
+        settings = _settings.value
+    )
+
     // --- Internals ---
 
     private suspend fun <T> mutate(block: () -> T): Result<T> = withContext(Dispatchers.IO) {

@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.content.Context
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -45,8 +46,12 @@ data class SynthesizedAudio(
  * auto-glossary extraction, spoiler-free character/plot handbooks, and Gemini Neural TTS.
  */
 class AiCompanionService(
-    private val settingsStore: GeminiSettingsStore
+    private val settingsStore: GeminiSettingsStore,
+    appContext: Context? = null
 ) {
+
+    private val firebaseAi = FirebaseAiHelper(appContext?.applicationContext)
+    private val openAiClient = OpenAiCompatibleClient()
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -54,12 +59,20 @@ class AiCompanionService(
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    private fun requireConfig(): GeminiConfig {
-        val cfg = settingsStore.getConfig()
-        if (cfg.apiKey.isBlank()) {
-            throw IllegalStateException("Укажите Gemini API ключ в Профиле.")
+    private fun requireGeminiKeyForTts(): String {
+        val key = settingsStore.getGeminiApiKey()
+        if (key.isBlank()) {
+            throw IllegalStateException("Для нейросетевой озвучки укажите ключ Google Gemini в Профиле (или выберите офлайн-озвучку).")
         }
-        return cfg
+        return key
+    }
+
+    private fun currentConfigOrAiLogic(): GeminiConfig {
+        val cfg = settingsStore.getConfig()
+        if (cfg.isConfigured || firebaseAi.isAvailable()) {
+            return cfg
+        }
+        throw IllegalStateException("Укажите API ключ ИИ (${cfg.provider.shortName}) в Профиле.")
     }
 
     // --- 1. Auto-glossary extraction ---
@@ -70,7 +83,7 @@ class AiCompanionService(
         chapterText: String,
         existingGlossary: List<GlossaryEntry>
     ): List<GlossaryEntry> = withContext(Dispatchers.IO) {
-        val cfg = requireConfig()
+        val cfg = currentConfigOrAiLogic()
         val existingBlock = existingGlossary.take(120)
             .joinToString("\n") { "- ${it.original} -> ${it.translation} (${it.category})" }
             .ifBlank { "(глоссарий пока пуст)" }
@@ -145,7 +158,7 @@ class AiCompanionService(
         glossary: List<GlossaryEntry>,
         previousContext: String
     ): TranslatedChunkResult = withContext(Dispatchers.IO) {
-        val cfg = requireConfig()
+        val cfg = currentConfigOrAiLogic()
         val glossaryBlock = glossary.take(140)
             .joinToString("\n") { g ->
                 val notePart = if (g.note.isNotBlank()) " [${g.note}]" else ""
@@ -235,7 +248,7 @@ class AiCompanionService(
         chaptersDigest: String,
         existingHandbook: BookHandbook?
     ): BookHandbook = withContext(Dispatchers.IO) {
-        val cfg = requireConfig()
+        val cfg = currentConfigOrAiLogic()
         val schema = JSONObject().apply {
             put("type", "OBJECT")
             put("properties", JSONObject().apply {
@@ -343,7 +356,7 @@ class AiCompanionService(
         style: TtsVoiceStyle,
         preferredModel: String
     ): SynthesizedAudio = withContext(Dispatchers.IO) {
-        val cfg = requireConfig()
+        val geminiKey = requireGeminiKeyForTts()
         val cleanText = text.trim().take(2400)
         if (cleanText.isEmpty()) {
             throw IllegalArgumentException("Пустой текст для озвучки.")
@@ -353,14 +366,14 @@ class AiCompanionService(
         val fallback = FALLBACK_GEMINI_TTS_MODEL
 
         try {
-            return@withContext callTtsEndpoint(cfg.apiKey, primary, cleanText, voiceName, style, includeSystemInstruction = true)
+            return@withContext callTtsEndpoint(geminiKey, primary, cleanText, voiceName, style, includeSystemInstruction = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: HttpStatusException) {
             // Some TTS endpoints reject system_instruction with 400; retry cleanly without it
             if (e.code == 400) {
                 try {
-                    return@withContext callTtsEndpoint(cfg.apiKey, primary, cleanText, voiceName, style, includeSystemInstruction = false)
+                    return@withContext callTtsEndpoint(geminiKey, primary, cleanText, voiceName, style, includeSystemInstruction = false)
                 } catch (retryErr: CancellationException) {
                     throw retryErr
                 } catch (retryErr: Exception) {
@@ -378,10 +391,10 @@ class AiCompanionService(
         }
 
         try {
-            callTtsEndpoint(cfg.apiKey, fallback, cleanText, voiceName, style, includeSystemInstruction = true)
+            callTtsEndpoint(geminiKey, fallback, cleanText, voiceName, style, includeSystemInstruction = true)
         } catch (e: HttpStatusException) {
             if (e.code == 400) {
-                callTtsEndpoint(cfg.apiKey, fallback, cleanText, voiceName, style, includeSystemInstruction = false)
+                callTtsEndpoint(geminiKey, fallback, cleanText, voiceName, style, includeSystemInstruction = false)
             } else {
                 throw e
             }
@@ -471,6 +484,24 @@ class AiCompanionService(
         schema: JSONObject,
         systemInstruction: String?
     ): String {
+        if (cfg.isConfigured && cfg.provider.isOpenAiCompatible) {
+            return openAiClient.generateStructuredJson(
+                config = cfg,
+                prompt = prompt,
+                schema = schema,
+                systemInstruction = systemInstruction
+            )
+        }
+        if (!cfg.isConfigured && firebaseAi.isAvailable()) {
+            val fbSchema = firebaseAi.jsonSchemaToFirebaseSchema(schema)
+            return firebaseAi.generateStructuredJson(
+                prompt = prompt,
+                schema = fbSchema,
+                systemInstruction = systemInstruction,
+                maxTokens = 8192
+            )
+        }
+
         val primary = cfg.primaryModel
         val fallback = cfg.fallbackModel
         val distinctFallback = fallback.isNotBlank() && !fallback.equals(primary, ignoreCase = true)

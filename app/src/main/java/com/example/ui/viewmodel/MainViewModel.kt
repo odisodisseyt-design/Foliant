@@ -54,33 +54,41 @@ class MainViewModel(
     val bookStorage: BookStorage
 ) : ViewModel() {
 
+    private fun unwrapFirestoreOrRethrow(error: Throwable, fallbackMsg: String): String {
+        val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<com.google.firebase.firestore.FirebaseFirestoreException>()
+            .firstOrNull()
+        if (firestoreError == null && error is CancellationException) throw error
+        return (firestoreError ?: error).localizedMessage ?: fallbackMsg
+    }
+
     val booksState: StateFlow<UiState<List<BookRecord>>> = repository.observeBooks(uid)
         .map<List<BookRecord>, UiState<List<BookRecord>>> { UiState.Success(it) }
         .catch { error ->
-            if (error is CancellationException) throw error
-            emit(UiState.Error(error.localizedMessage ?: "Не удалось загрузить библиотеку."))
+            emit(UiState.Error(unwrapFirestoreOrRethrow(error, "Не удалось загрузить библиотеку.")))
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val annotationsState: StateFlow<UiState<List<AnnotationRecord>>> = repository.observeAnnotations(uid)
         .map<List<AnnotationRecord>, UiState<List<AnnotationRecord>>> { UiState.Success(it) }
         .catch { error ->
-            if (error is CancellationException) throw error
-            emit(UiState.Error(error.localizedMessage ?: "Не удалось загрузить цитаты."))
+            emit(UiState.Error(unwrapFirestoreOrRethrow(error, "Не удалось загрузить цитаты.")))
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val vocabularyState: StateFlow<UiState<List<VocabularyRecord>>> = repository.observeVocabulary(uid)
         .map<List<VocabularyRecord>, UiState<List<VocabularyRecord>>> { UiState.Success(it) }
         .catch { error ->
-            if (error is CancellationException) throw error
-            emit(UiState.Error(error.localizedMessage ?: "Не удалось загрузить словарь."))
+            emit(UiState.Error(unwrapFirestoreOrRethrow(error, "Не удалось загрузить словарь.")))
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val settingsState: StateFlow<ReaderSettings> = repository.observeReaderSettings(uid)
         .catch { error ->
-            if (error is CancellationException) throw error
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<com.google.firebase.firestore.FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
             emit(ReaderSettings(userId = uid))
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), ReaderSettings(userId = uid))

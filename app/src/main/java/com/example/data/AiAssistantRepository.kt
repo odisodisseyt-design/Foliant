@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.content.Context
 import android.util.Log
 import com.example.ui.state.DictionaryCardResult
 import kotlinx.coroutines.CancellationException
@@ -51,8 +52,12 @@ private class GeminiApiException(
 ) : IOException(userMessage)
 
 class AiAssistantRepository(
-    private val settingsStore: GeminiSettingsStore
+    private val settingsStore: GeminiSettingsStore,
+    appContext: Context? = null
 ) {
+
+    private val firebaseAi = FirebaseAiHelper(appContext?.applicationContext)
+    private val openAiClient = OpenAiCompatibleClient()
 
     private val baseClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -361,14 +366,29 @@ class AiAssistantRepository(
      * Streams AI response text for chapter summaries, term breakdowns, or freeform reader Q&A.
      */
     fun streamPrompt(prompt: String): Flow<String> = flow {
-        val config = requireConfig()
-        val result = runWithFallback(
-            config = config,
-            contents = singleUserContent(prompt),
-            systemInstruction = readerSystemInstructionText,
-            isDictionary = false,
-            onChunk = { accumulated -> emit(accumulated) }
-        )
+        val config = settingsStore.getConfig()
+        val result = when {
+            config.isConfigured && config.provider.isOpenAiCompatible -> openAiClient.streamChat(
+                config = config,
+                systemInstruction = readerSystemInstructionText,
+                history = emptyList(),
+                userPrompt = prompt,
+                onChunk = { accumulated -> emit(accumulated) }
+            )
+            config.isConfigured -> runWithFallback(
+                config = config,
+                contents = singleUserContent(prompt),
+                systemInstruction = readerSystemInstructionText,
+                isDictionary = false,
+                onChunk = { accumulated -> emit(accumulated) }
+            )
+            firebaseAi.isAvailable() -> firebaseAi.streamText(
+                prompt = prompt,
+                systemInstruction = readerSystemInstructionText,
+                onChunk = { accumulated -> emit(accumulated) }
+            )
+            else -> throw IllegalStateException("Укажите API ключ ИИ (${config.provider.shortName}) в Профиле.")
+        }
         if (result.isBlank()) {
             throw IllegalStateException("Модель вернула пустой ответ.")
         }
@@ -382,43 +402,70 @@ class AiAssistantRepository(
         bookContext: String,
         userMessage: String
     ): Flow<String> = flow {
-        val config = requireConfig()
-        val contents = JSONArray().apply {
-            put(
-                JSONObject().apply {
-                    put("role", "user")
-                    put("parts", JSONArray().put(JSONObject().put("text", "Контекст текущей книги для твоих ответов:\n$bookContext")))
-                }
-            )
-            put(
-                JSONObject().apply {
-                    put("role", "model")
-                    put("parts", JSONArray().put(JSONObject().put("text", "Понял контекст книги. Отвечу без спойлеров к будущим главам.")))
-                }
-            )
-            history.takeLast(10).forEach { msg ->
-                put(
-                    JSONObject().apply {
-                        put("role", if (msg.isUser) "user" else "model")
-                        put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
+        val config = settingsStore.getConfig()
+        val reply = when {
+            config.isConfigured && config.provider.isOpenAiCompatible -> {
+                val mappedHistory = buildList {
+                    add("user" to "Контекст текущей книги для твоих ответов:\n$bookContext")
+                    add("assistant" to "Понял контекст книги. Отвечу без спойлеров к будущим главам.")
+                    history.takeLast(10).forEach { msg ->
+                        add((if (msg.isUser) "user" else "assistant") to msg.text)
                     }
+                }
+                openAiClient.streamChat(
+                    config = config,
+                    systemInstruction = readerSystemInstructionText,
+                    history = mappedHistory,
+                    userPrompt = userMessage,
+                    onChunk = { accumulated -> emit(accumulated) }
                 )
             }
-            put(
-                JSONObject().apply {
-                    put("role", "user")
-                    put("parts", JSONArray().put(JSONObject().put("text", userMessage)))
+            config.isConfigured -> {
+                val contents = JSONArray().apply {
+                    put(
+                        JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().put(JSONObject().put("text", "Контекст текущей книги для твоих ответов:\n$bookContext")))
+                        }
+                    )
+                    put(
+                        JSONObject().apply {
+                            put("role", "model")
+                            put("parts", JSONArray().put(JSONObject().put("text", "Понял контекст книги. Отвечу без спойлеров к будущим главам.")))
+                        }
+                    )
+                    history.takeLast(10).forEach { msg ->
+                        put(
+                            JSONObject().apply {
+                                put("role", if (msg.isUser) "user" else "model")
+                                put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
+                            }
+                        )
+                    }
+                    put(
+                        JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().put(JSONObject().put("text", userMessage)))
+                        }
+                    )
                 }
+                runWithFallback(
+                    config = config,
+                    contents = contents,
+                    systemInstruction = readerSystemInstructionText,
+                    isDictionary = false,
+                    onChunk = { accumulated -> emit(accumulated) }
+                )
+            }
+            firebaseAi.isAvailable() -> firebaseAi.streamChat(
+                history = history,
+                bookContext = bookContext,
+                userMessage = userMessage,
+                systemInstruction = readerSystemInstructionText,
+                onChunk = { accumulated -> emit(accumulated) }
             )
+            else -> throw IllegalStateException("Укажите API ключ ИИ (${config.provider.shortName}) в Профиле.")
         }
-
-        val reply = runWithFallback(
-            config = config,
-            contents = contents,
-            systemInstruction = readerSystemInstructionText,
-            isDictionary = false,
-            onChunk = { accumulated -> emit(accumulated) }
-        )
         if (reply.isBlank()) {
             throw IllegalStateException("Модель вернула пустой ответ.")
         }
@@ -433,7 +480,7 @@ class AiAssistantRepository(
         bookTitle: String,
         targetLanguage: String
     ): DictionaryCardResult {
-        val config = requireConfig()
+        val config = settingsStore.getConfig()
         val prompt = """
             Проанализируй слово или фразу из книги «$bookTitle».
             Выбранный фрагмент: "$selectedText"
@@ -446,13 +493,31 @@ class AiAssistantRepository(
 
         var rawResponse = ""
         kotlinx.coroutines.withContext(Dispatchers.IO) {
-            rawResponse = runWithFallback(
-                config = config,
-                contents = singleUserContent(prompt),
-                systemInstruction = null,
-                isDictionary = true,
-                onChunk = { /* accumulated returned below */ }
-            )
+            rawResponse = when {
+                config.isConfigured && config.provider.isOpenAiCompatible -> openAiClient.generateStructuredJson(
+                    config = config,
+                    prompt = prompt,
+                    schema = buildDictionarySchema(),
+                    systemInstruction = "Ты — точный литературный словарь и переводчик."
+                )
+                config.isConfigured -> runWithFallback(
+                    config = config,
+                    contents = singleUserContent(prompt),
+                    systemInstruction = null,
+                    isDictionary = true,
+                    onChunk = { /* accumulated returned below */ }
+                )
+                firebaseAi.isAvailable() -> {
+                    val schema = firebaseAi.jsonSchemaToFirebaseSchema(buildDictionarySchema())
+                    firebaseAi.generateStructuredJson(
+                        prompt = prompt,
+                        schema = schema,
+                        systemInstruction = null,
+                        maxTokens = 4096
+                    )
+                }
+                else -> throw IllegalStateException("Укажите API ключ ИИ (${config.provider.shortName}) в Профиле.")
+            }
         }
 
         val cleanedJson = stripCodeFences(rawResponse).trim()
@@ -474,6 +539,35 @@ class AiAssistantRepository(
             sourceLang = json.optString("sourceLang", "Авто").ifBlank { "Авто" },
             targetLang = targetLanguage
         )
+    }
+
+    /**
+     * Quick connection test for the currently configured provider (Gemini or OpenAI-compatible).
+     */
+    suspend fun testConnection(config: GeminiConfig): Result<String> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        if (!config.isConfigured) {
+            return@withContext Result.failure(
+                IllegalStateException("Сначала укажите ключ${if (config.provider == AiProvider.CUSTOM) ", Base URL и модель" else ""} для ${config.provider.shortName}.")
+            )
+        }
+        if (config.provider.isOpenAiCompatible) {
+            openAiClient.testConnection(config)
+        } else {
+            try {
+                val reply = runWithFallback(
+                    config = config,
+                    contents = singleUserContent("Ответь одним словом: ОК"),
+                    systemInstruction = null,
+                    isDictionary = false,
+                    onChunk = {}
+                ).trim().take(40).ifBlank { "ОК" }
+                Result.success("Подключено: Gemini (${config.primaryModel}) — «$reply»")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
     }
 
     private fun stripCodeFences(text: String): String {

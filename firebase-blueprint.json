@@ -1,0 +1,170 @@
+{
+  "entities": {
+    "Book": {
+      "title": "Book",
+      "description": "Synced book metadata and reading progress for a signed-in reader (binary book files remain on-device).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of owner" },
+        "title": { "type": "string" },
+        "author": { "type": "string" },
+        "format": { "type": "string", "enum": ["EPUB", "FB2", "TXT", "MD", "PDF"] },
+        "language": { "type": "string" },
+        "description": { "type": "string" },
+        "fileChecksum": { "type": "string" },
+        "fileSizeBytes": { "type": "integer" },
+        "localFileName": { "type": "string" },
+        "totalChapters": { "type": "integer" },
+        "totalUnits": { "type": "integer" },
+        "currentChapterIndex": { "type": "integer" },
+        "currentParagraphIndex": { "type": "integer" },
+        "progressPercent": { "type": "number" },
+        "status": { "type": "string", "enum": ["UNREAD", "READING", "FINISHED"] },
+        "favorite": { "type": "boolean" },
+        "sampleBook": { "type": "boolean" },
+        "lastOpenedAt": { "type": "string", "format": "date-time", "description": "Set via FieldValue.serverTimestamp()" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Set via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Set via FieldValue.serverTimestamp()" }
+      },
+      "required": [
+        "userId",
+        "title",
+        "author",
+        "format",
+        "language",
+        "fileChecksum",
+        "fileSizeBytes",
+        "totalChapters",
+        "totalUnits",
+        "currentChapterIndex",
+        "currentParagraphIndex",
+        "progressPercent",
+        "status",
+        "favorite",
+        "sampleBook",
+        "lastOpenedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Annotation": {
+      "title": "Annotation",
+      "description": "Synced bookmark, highlight, or note linked to a book.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "bookId": { "type": "string" },
+        "bookTitle": { "type": "string" },
+        "bookAuthor": { "type": "string" },
+        "kind": { "type": "string", "enum": ["BOOKMARK", "HIGHLIGHT", "NOTE"] },
+        "chapterIndex": { "type": "integer" },
+        "paragraphIndex": { "type": "integer" },
+        "chapterTitle": { "type": "string" },
+        "quoteText": { "type": "string" },
+        "noteText": { "type": "string" },
+        "colorKey": { "type": "string", "enum": ["AMBER", "SAGE", "ROSE", "SKY"] },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Set via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Set via FieldValue.serverTimestamp()" }
+      },
+      "required": [
+        "userId",
+        "bookId",
+        "bookTitle",
+        "bookAuthor",
+        "kind",
+        "chapterIndex",
+        "paragraphIndex",
+        "chapterTitle",
+        "quoteText",
+        "colorKey",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VocabularyEntry": {
+      "title": "VocabularyEntry",
+      "description": "Synced AI dictionary word or phrase saved by the reader.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "word": { "type": "string" },
+        "translation": { "type": "string" },
+        "definition": { "type": "string" },
+        "synonyms": { "type": "string" },
+        "contextSentence": { "type": "string" },
+        "sourceLang": { "type": "string" },
+        "targetLang": { "type": "string" },
+        "bookId": { "type": "string" },
+        "bookTitle": { "type": "string" },
+        "mastered": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Set via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Set via FieldValue.serverTimestamp()" }
+      },
+      "required": [
+        "userId",
+        "word",
+        "translation",
+        "definition",
+        "contextSentence",
+        "sourceLang",
+        "targetLang",
+        "mastered",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ReaderSettings": {
+      "title": "ReaderSettings",
+      "description": "Synced typography, theme, and speech preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "theme": { "type": "string", "enum": ["PAPER", "SEPIA", "NIGHT", "OLED"] },
+        "fontFamily": { "type": "string", "enum": ["LITERATA", "LORA", "MERRIWEATHER", "INTER"] },
+        "fontSizeSp": { "type": "integer" },
+        "lineHeightMultiplier": { "type": "number" },
+        "horizontalMarginDp": { "type": "integer" },
+        "paragraphSpacingDp": { "type": "integer" },
+        "justifyText": { "type": "boolean" },
+        "pageMode": { "type": "string", "enum": ["PAGED", "SCROLL"] },
+        "ttsSpeed": { "type": "number" },
+        "ttsPitch": { "type": "number" },
+        "targetLanguage": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Set via FieldValue.serverTimestamp()" }
+      },
+      "required": [
+        "userId",
+        "theme",
+        "fontFamily",
+        "fontSizeSp",
+        "lineHeightMultiplier",
+        "horizontalMarginDp",
+        "paragraphSpacingDp",
+        "justifyText",
+        "pageMode",
+        "ttsSpeed",
+        "ttsPitch",
+        "targetLanguage",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/books/{bookId}": {
+      "schema": { "$ref": "#/entities/Book" },
+      "description": "Per-user synced book metadata and reading progress."
+    },
+    "/users/{userId}/annotations/{annotationId}": {
+      "schema": { "$ref": "#/entities/Annotation" },
+      "description": "Per-user synced bookmarks, highlights, and notes."
+    },
+    "/users/{userId}/vocabulary/{entryId}": {
+      "schema": { "$ref": "#/entities/VocabularyEntry" },
+      "description": "Per-user synced dictionary entries."
+    },
+    "/users/{userId}/settings/{settingsId}": {
+      "schema": { "$ref": "#/entities/ReaderSettings" },
+      "description": "Per-user synced reader settings (doc ID: reader)."
+    }
+  }
+}

@@ -38,21 +38,29 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.core.attemptAutoSignIn
+import com.example.core.isFirebaseAvailable
+import com.example.core.onGoogleSignInClicked
+import com.example.core.signOutGoogle
 import com.example.data.AiAssistantRepository
 import com.example.data.AiCompanionService
 import com.example.data.BookCompanionStore
 import com.example.data.BookRecord
+import com.example.data.CloudFoliantRepository
 import com.example.data.FoliantDataSource
 import com.example.data.GeminiSettingsStore
 import com.example.data.LOCAL_USER_ID
@@ -68,6 +76,11 @@ import com.example.ui.state.UiState
 import com.example.ui.theme.FoliantTheme
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.ReaderViewModel
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import kotlinx.coroutines.launch
 
 enum class HomeTab(
     val label: String,
@@ -80,20 +93,81 @@ enum class HomeTab(
     PROFILE("Профиль", Icons.Rounded.Person, Icons.Outlined.Person)
 }
 
+data class CloudAccountState(
+    val firebaseAvailable: Boolean = false,
+    val isSignedIn: Boolean = false,
+    val displayName: String? = null,
+    val email: String? = null,
+    val isSigningIn: Boolean = false,
+    val isSyncing: Boolean = false,
+    val errorMessage: String? = null
+)
+
 @Composable
 fun FoliantAppRoot() {
-    val context = LocalContext.current.applicationContext
-    val uid = LOCAL_USER_ID
+    val hostContext = LocalContext.current
+    val appContext = hostContext.applicationContext
+    val scope = rememberCoroutineScope()
 
-    val repository: FoliantDataSource = remember(context) { LocalFoliantRepository(context) }
-    val geminiSettingsStore = remember(context) { GeminiSettingsStore(context) }
-    val companionStore = remember(context) { BookCompanionStore(context) }
-    val aiRepository = remember(geminiSettingsStore) { AiAssistantRepository(geminiSettingsStore) }
-    val companionService = remember(geminiSettingsStore) { AiCompanionService(geminiSettingsStore) }
-    val bookStorage = remember(context) { BookStorage(context) }
-    val ttsController = remember(context, geminiSettingsStore, companionService, companionStore) {
+    val firebaseAvailable = remember(appContext) { isFirebaseAvailable(appContext) }
+    val credentialManager = remember(hostContext) { CredentialManager.create(hostContext) }
+
+    var currentUser by remember(firebaseAvailable) {
+        mutableStateOf<FirebaseUser?>(
+            if (firebaseAvailable) runCatching { Firebase.auth.currentUser }.getOrNull() else null
+        )
+    }
+    var isSigningIn by remember { mutableStateOf(false) }
+    var isSyncing by remember { mutableStateOf(false) }
+    var authError by remember { mutableStateOf<String?>(null) }
+    var pendingCloudMessage by remember { mutableStateOf<String?>(null) }
+
+    if (firebaseAvailable) {
+        DisposableEffect(Unit) {
+            val auth = Firebase.auth
+            val listener = FirebaseAuth.AuthStateListener { a ->
+                currentUser = a.currentUser
+            }
+            auth.addAuthStateListener(listener)
+            onDispose { auth.removeAuthStateListener(listener) }
+        }
+
+        // Silent voluntary check for an already authorized account; never blocks app usage
+        LaunchedEffect(Unit) {
+            if (currentUser == null) {
+                attemptAutoSignIn(
+                    context = hostContext,
+                    credentialManager = credentialManager,
+                    scope = scope,
+                    onAuthSuccess = {
+                        currentUser = runCatching { Firebase.auth.currentUser }.getOrNull()
+                    }
+                )
+            }
+        }
+    }
+
+    val localRepository = remember(appContext) { LocalFoliantRepository(appContext) }
+    val cloudRepository = remember(appContext, firebaseAvailable) {
+        if (firebaseAvailable) {
+            runCatching { CloudFoliantRepository(appContext) }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    val geminiSettingsStore = remember(appContext) { GeminiSettingsStore(appContext) }
+    val companionStore = remember(appContext) { BookCompanionStore(appContext) }
+    val aiRepository = remember(geminiSettingsStore, appContext) {
+        AiAssistantRepository(geminiSettingsStore, appContext)
+    }
+    val companionService = remember(geminiSettingsStore, appContext) {
+        AiCompanionService(geminiSettingsStore, appContext)
+    }
+    val bookStorage = remember(appContext) { BookStorage(appContext) }
+    val ttsController = remember(appContext, geminiSettingsStore, companionService, companionStore) {
         TtsController(
-            context = context,
+            context = appContext,
             settingsStore = geminiSettingsStore,
             companionService = companionService,
             companionStore = companionStore
@@ -104,158 +178,249 @@ fun FoliantAppRoot() {
         onDispose { ttsController.release() }
     }
 
-    val mainViewModel: MainViewModel = viewModel(
-        key = uid,
-        factory = viewModelFactory {
-            initializer {
-                MainViewModel(
-                    uid = uid,
-                    repository = repository,
-                    bookStorage = bookStorage
-                )
-            }
-        }
+    val activeUid = currentUser?.uid?.takeIf { it.isNotBlank() && cloudRepository != null } ?: LOCAL_USER_ID
+    val activeRepository: FoliantDataSource = if (activeUid != LOCAL_USER_ID && cloudRepository != null) {
+        cloudRepository
+    } else {
+        localRepository
+    }
+
+    val accountState = CloudAccountState(
+        firebaseAvailable = firebaseAvailable && cloudRepository != null,
+        isSignedIn = activeUid != LOCAL_USER_ID,
+        displayName = currentUser?.displayName,
+        email = currentUser?.email,
+        isSigningIn = isSigningIn,
+        isSyncing = isSyncing,
+        errorMessage = authError
     )
 
-    val settings by mainViewModel.settingsState.collectAsState()
-    val annotationsState by mainViewModel.annotationsState.collectAsState()
-    val toastMessage by mainViewModel.toastMessage.collectAsState()
-
-    var activeTab by remember { mutableStateOf(HomeTab.LIBRARY) }
-    var openedBook by remember { mutableStateOf<BookRecord?>(null) }
-    val snackbarHostState = remember { SnackbarHostState() }
-
-    LaunchedEffect(toastMessage) {
-        val msg = toastMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        mainViewModel.clearToast()
-    }
-
-    // Back from secondary tabs returns to Library tab
-    BackHandler(enabled = openedBook == null && activeTab != HomeTab.LIBRARY) {
-        activeTab = HomeTab.LIBRARY
-    }
-
-    FoliantTheme(readerTheme = settings.readerTheme) {
-        AnimatedContent(
-            targetState = openedBook,
-            transitionSpec = { fadeIn() togetherWith fadeOut() },
-            label = "reader_transition"
-        ) { book ->
-            if (book != null) {
-                val readerKey = "${uid}_${book.id}_${book.currentChapterIndex}_${book.currentParagraphIndex}"
-                val readerViewModel: ReaderViewModel = viewModel(
-                    key = readerKey,
-                    factory = viewModelFactory {
-                        initializer {
-                            ReaderViewModel(
-                                book = book,
-                                repository = repository,
-                                aiRepository = aiRepository,
-                                companionService = companionService,
-                                companionStore = companionStore,
-                                bookStorage = bookStorage,
-                                ttsController = ttsController
-                            )
-                        }
+    val performSync: () -> Unit = {
+        val repo = cloudRepository
+        if (repo != null && currentUser != null && !isSyncing) {
+            scope.launch {
+                isSyncing = true
+                authError = null
+                val res = repo.syncLocalSnapshotToCloud(localRepository.currentSnapshot())
+                isSyncing = false
+                res.onSuccess { count ->
+                    pendingCloudMessage = if (count > 0) {
+                        "Синхронизировано с облаком новых записей: $count."
+                    } else {
+                        "Данные уже синхронизированы с облаком."
                     }
-                )
-                val bookAnnotations = (annotationsState as? UiState.Success)?.data
-                    ?.filter { it.bookId == book.id }
-                    .orEmpty()
+                }.onFailure { err ->
+                    authError = err.localizedMessage ?: "Не удалось синхронизировать данные."
+                }
+            }
+        }
+    }
 
-                ReaderScreen(
-                    book = book,
-                    readerViewModel = readerViewModel,
-                    settings = settings,
-                    bookAnnotations = bookAnnotations,
-                    onUpdateSettings = { transform -> mainViewModel.updateSettings(transform) },
-                    onBack = { openedBook = null }
-                )
-            } else {
-                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                    val useRail = maxWidth >= 600.dp
+    val onGoogleSignIn: () -> Unit = {
+        authError = null
+        isSigningIn = true
+        onGoogleSignInClicked(
+            context = hostContext,
+            credentialManager = credentialManager,
+            scope = scope,
+            onAuthSuccess = {
+                isSigningIn = false
+                currentUser = runCatching { Firebase.auth.currentUser }.getOrNull()
+                pendingCloudMessage = "Вход через Google выполнен. Облачная синхронизация активна."
+                performSync()
+            },
+            onAuthError = { msg ->
+                isSigningIn = false
+                authError = msg
+            },
+            onAuthCancelled = {
+                isSigningIn = false
+            }
+        )
+    }
 
-                    if (useRail) {
-                        Scaffold(
-                            snackbarHost = { SnackbarHost(snackbarHostState) },
-                            contentWindowInsets = WindowInsets(0, 0, 0, 0)
-                        ) { innerPadding ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(innerPadding)
-                                    .windowInsetsPadding(WindowInsets.statusBars)
-                                    .windowInsetsPadding(WindowInsets.navigationBars)
-                            ) {
-                                NavigationRail {
-                                    HomeTab.entries.forEach { tab ->
-                                        val selected = activeTab == tab
-                                        NavigationRailItem(
-                                            selected = selected,
-                                            onClick = { activeTab = tab },
-                                            icon = {
-                                                Icon(
-                                                    if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                    contentDescription = tab.label
-                                                )
-                                            },
-                                            label = { Text(tab.label) },
-                                            modifier = Modifier.testTag("nav_rail_${tab.name.lowercase()}")
+    val onGoogleSignOut: () -> Unit = {
+        signOutGoogle(
+            credentialManager = credentialManager,
+            scope = scope,
+            onSignOutComplete = {
+                currentUser = null
+                authError = null
+                pendingCloudMessage = "Вы перешли в локальный режим. Ваши данные на устройстве сохранены."
+            }
+        )
+    }
+
+    key(activeUid) {
+        val mainViewModel: MainViewModel = viewModel(
+            key = activeUid,
+            factory = viewModelFactory {
+                initializer {
+                    MainViewModel(
+                        uid = activeUid,
+                        repository = activeRepository,
+                        bookStorage = bookStorage
+                    )
+                }
+            }
+        )
+
+        LaunchedEffect(pendingCloudMessage) {
+            val msg = pendingCloudMessage ?: return@LaunchedEffect
+            mainViewModel.showToast(msg)
+            pendingCloudMessage = null
+        }
+
+        val settings by mainViewModel.settingsState.collectAsState()
+        val annotationsState by mainViewModel.annotationsState.collectAsState()
+        val toastMessage by mainViewModel.toastMessage.collectAsState()
+
+        var activeTab by remember { mutableStateOf(HomeTab.LIBRARY) }
+        var openedBook by remember { mutableStateOf<BookRecord?>(null) }
+        val snackbarHostState = remember { SnackbarHostState() }
+
+        LaunchedEffect(toastMessage) {
+            val msg = toastMessage ?: return@LaunchedEffect
+            snackbarHostState.showSnackbar(msg)
+            mainViewModel.clearToast()
+        }
+
+        // Back from secondary tabs returns to Library tab
+        BackHandler(enabled = openedBook == null && activeTab != HomeTab.LIBRARY) {
+            activeTab = HomeTab.LIBRARY
+        }
+
+        FoliantTheme(readerTheme = settings.readerTheme) {
+            AnimatedContent(
+                targetState = openedBook,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "reader_transition"
+            ) { book ->
+                if (book != null) {
+                    val readerKey = "${activeUid}_${book.id}_${book.currentChapterIndex}_${book.currentParagraphIndex}"
+                    val readerViewModel: ReaderViewModel = viewModel(
+                        key = readerKey,
+                        factory = viewModelFactory {
+                            initializer {
+                                ReaderViewModel(
+                                    book = book,
+                                    repository = activeRepository,
+                                    aiRepository = aiRepository,
+                                    companionService = companionService,
+                                    companionStore = companionStore,
+                                    bookStorage = bookStorage,
+                                    ttsController = ttsController
+                                )
+                            }
+                        }
+                    )
+                    val bookAnnotations = (annotationsState as? UiState.Success)?.data
+                        ?.filter { it.bookId == book.id }
+                        .orEmpty()
+
+                    ReaderScreen(
+                        book = book,
+                        readerViewModel = readerViewModel,
+                        settings = settings,
+                        bookAnnotations = bookAnnotations,
+                        onUpdateSettings = { transform -> mainViewModel.updateSettings(transform) },
+                        onBack = { openedBook = null }
+                    )
+                } else {
+                    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                        val useRail = maxWidth >= 600.dp
+
+                        if (useRail) {
+                            Scaffold(
+                                snackbarHost = { SnackbarHost(snackbarHostState) },
+                                contentWindowInsets = WindowInsets(0, 0, 0, 0)
+                            ) { innerPadding ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(innerPadding)
+                                        .windowInsetsPadding(WindowInsets.statusBars)
+                                        .windowInsetsPadding(WindowInsets.navigationBars)
+                                ) {
+                                    NavigationRail {
+                                        HomeTab.entries.forEach { tab ->
+                                            val selected = activeTab == tab
+                                            NavigationRailItem(
+                                                selected = selected,
+                                                onClick = { activeTab = tab },
+                                                icon = {
+                                                    Icon(
+                                                        if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                        contentDescription = tab.label
+                                                    )
+                                                },
+                                                label = { Text(tab.label) },
+                                                modifier = Modifier.testTag("nav_rail_${tab.name.lowercase()}")
+                                            )
+                                        }
+                                    }
+                                    Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                                        HomeTabContent(
+                                            activeTab = activeTab,
+                                            mainViewModel = mainViewModel,
+                                            geminiSettingsStore = geminiSettingsStore,
+                                            companionStore = companionStore,
+                                            aiRepository = aiRepository,
+                                            cloudAccount = accountState,
+                                            onSignIn = onGoogleSignIn,
+                                            onSignOut = onGoogleSignOut,
+                                            onSyncNow = performSync,
+                                            onOpenBook = { openedBook = it }
                                         )
                                     }
                                 }
-                                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                            }
+                        } else {
+                            Scaffold(
+                                snackbarHost = { SnackbarHost(snackbarHostState) },
+                                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                                bottomBar = {
+                                    NavigationBar(
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        windowInsets = WindowInsets.navigationBars
+                                    ) {
+                                        HomeTab.entries.forEach { tab ->
+                                            val selected = activeTab == tab
+                                            NavigationBarItem(
+                                                selected = selected,
+                                                onClick = { activeTab = tab },
+                                                icon = {
+                                                    Icon(
+                                                        if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                        contentDescription = tab.label
+                                                    )
+                                                },
+                                                label = { Text(tab.label) },
+                                                modifier = Modifier.testTag("nav_bar_${tab.name.lowercase()}")
+                                            )
+                                        }
+                                    }
+                                }
+                            ) { innerPadding ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(innerPadding)
+                                        .windowInsetsPadding(WindowInsets.statusBars)
+                                ) {
                                     HomeTabContent(
                                         activeTab = activeTab,
                                         mainViewModel = mainViewModel,
                                         geminiSettingsStore = geminiSettingsStore,
                                         companionStore = companionStore,
+                                        aiRepository = aiRepository,
+                                        cloudAccount = accountState,
+                                        onSignIn = onGoogleSignIn,
+                                        onSignOut = onGoogleSignOut,
+                                        onSyncNow = performSync,
                                         onOpenBook = { openedBook = it }
                                     )
                                 }
-                            }
-                        }
-                    } else {
-                        Scaffold(
-                            snackbarHost = { SnackbarHost(snackbarHostState) },
-                            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                            bottomBar = {
-                                NavigationBar(
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    windowInsets = WindowInsets.navigationBars
-                                ) {
-                                    HomeTab.entries.forEach { tab ->
-                                        val selected = activeTab == tab
-                                        NavigationBarItem(
-                                            selected = selected,
-                                            onClick = { activeTab = tab },
-                                            icon = {
-                                                Icon(
-                                                    if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                    contentDescription = tab.label
-                                                )
-                                            },
-                                            label = { Text(tab.label) },
-                                            modifier = Modifier.testTag("nav_bar_${tab.name.lowercase()}")
-                                        )
-                                    }
-                                }
-                            }
-                        ) { innerPadding ->
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(innerPadding)
-                                    .windowInsetsPadding(WindowInsets.statusBars)
-                            ) {
-                                HomeTabContent(
-                                    activeTab = activeTab,
-                                    mainViewModel = mainViewModel,
-                                    geminiSettingsStore = geminiSettingsStore,
-                                    companionStore = companionStore,
-                                    onOpenBook = { openedBook = it }
-                                )
                             }
                         }
                     }
@@ -271,6 +436,11 @@ private fun HomeTabContent(
     mainViewModel: MainViewModel,
     geminiSettingsStore: GeminiSettingsStore,
     companionStore: BookCompanionStore,
+    aiRepository: AiAssistantRepository,
+    cloudAccount: CloudAccountState,
+    onSignIn: () -> Unit,
+    onSignOut: () -> Unit,
+    onSyncNow: () -> Unit,
     onOpenBook: (BookRecord) -> Unit
 ) {
     when (activeTab) {
@@ -293,7 +463,12 @@ private fun HomeTabContent(
         HomeTab.PROFILE -> ProfileScreen(
             viewModel = mainViewModel,
             geminiSettingsStore = geminiSettingsStore,
-            companionStore = companionStore
+            companionStore = companionStore,
+            aiRepository = aiRepository,
+            cloudAccount = cloudAccount,
+            onGoogleSignIn = onSignIn,
+            onGoogleSignOut = onSignOut,
+            onSyncNow = onSyncNow
         )
     }
 }
