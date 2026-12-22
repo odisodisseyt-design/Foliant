@@ -38,7 +38,8 @@ data class TranslatedChunkResult(
 
 data class SynthesizedAudio(
     val pcmBytes: ByteArray,
-    val sampleRate: Int
+    val sampleRate: Int,
+    val container: AudioContainer = AudioContainer.PCM_24K
 )
 
 /**
@@ -59,10 +60,10 @@ class AiCompanionService(
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    private fun requireGeminiKeyForTts(): String {
-        val key = settingsStore.getGeminiApiKey()
+    private fun requireGeminiKeyForTts(explicitKey: String = ""): String {
+        val key = explicitKey.trim().ifBlank { settingsStore.getEffectiveTtsApiKey(NeuralTtsProvider.GEMINI) }
         if (key.isBlank()) {
-            throw IllegalStateException("Для нейросетевой озвучки укажите ключ Google Gemini в Профиле (или выберите офлайн-озвучку).")
+            throw IllegalStateException("Для нейросетевой озвучки Gemini укажите ключ в Профиле → «Нейро-диктор» (или выберите OpenRouter / офлайн-озвучку).")
         }
         return key
     }
@@ -348,15 +349,234 @@ class AiCompanionService(
         )
     }
 
-    // --- 4. Gemini Neural TTS (Russian studio audio, PCM16 24kHz) ---
+    // --- 4. Multi-provider Neural TTS (Gemini PCM + OpenAI-compatible /audio/speech) ---
+
+    suspend fun synthesizeSpeech(
+        provider: NeuralTtsProvider,
+        text: String,
+        model: String,
+        voiceName: String,
+        style: TtsVoiceStyle,
+        customBaseUrl: String = "",
+        explicitApiKey: String = ""
+    ): SynthesizedAudio = withContext(Dispatchers.IO) {
+        val cleanText = text.trim().take(2400)
+        if (cleanText.isEmpty()) {
+            throw IllegalArgumentException("Пустой текст для озвучки.")
+        }
+        if (provider == NeuralTtsProvider.GEMINI) {
+            return@withContext synthesizeSpeechPcm(
+                text = cleanText,
+                voiceName = voiceName.ifBlank { provider.defaultVoice },
+                style = style,
+                preferredModel = model.ifBlank { DEFAULT_GEMINI_TTS_MODEL },
+                explicitApiKey = explicitApiKey
+            )
+        }
+        val rawUrl = if (provider == NeuralTtsProvider.CUSTOM) customBaseUrl else provider.defaultBaseUrl
+        val baseUrl = normalizeOpenAiBaseUrl(rawUrl).getOrThrow()
+        val effectiveModel = model.trim().ifBlank { provider.defaultModel }
+        if (effectiveModel.isBlank()) {
+            throw IllegalStateException("Укажите модель озвучки для ${provider.shortName} в Профиле → «Нейро-диктор».")
+        }
+        val apiKey = explicitApiKey.trim().ifBlank { settingsStore.getEffectiveTtsApiKey(provider) }
+        if (apiKey.isBlank() && !isLocalHttpEndpoint(baseUrl)) {
+            throw IllegalStateException("Укажите API ключ для ${provider.shortName} в Профиле → «Нейро-диктор».")
+        }
+        try {
+            synthesizeOpenAiSpeech(
+                provider = provider,
+                baseUrl = baseUrl,
+                apiKey = apiKey,
+                model = effectiveModel,
+                text = cleanText,
+                voice = voiceName.trim(),
+                includeFormatAndVoice = true
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HttpStatusException) {
+            if (e.code == 400) {
+                Log.w(TAG, "${provider.shortName} TTS HTTP 400, retrying minimal payload")
+                synthesizeOpenAiSpeech(
+                    provider = provider,
+                    baseUrl = baseUrl,
+                    apiKey = apiKey,
+                    model = effectiveModel,
+                    text = cleanText,
+                    voice = "",
+                    includeFormatAndVoice = false
+                )
+            } else {
+                throw e
+            }
+        }
+    }
+
+    suspend fun testNeuralTts(
+        provider: NeuralTtsProvider,
+        model: String,
+        voiceName: String,
+        style: TtsVoiceStyle,
+        customBaseUrl: String = "",
+        explicitApiKey: String = ""
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val audio = synthesizeSpeech(
+                provider = provider,
+                text = "Проверка озвучки.",
+                model = model,
+                voiceName = voiceName,
+                style = style,
+                customBaseUrl = customBaseUrl,
+                explicitApiKey = explicitApiKey
+            )
+            if (audio.pcmBytes.isEmpty()) {
+                return@withContext Result.failure(IOException("Сервер вернул пустое аудио."))
+            }
+            val kb = (audio.pcmBytes.size / 1024.0).coerceAtLeast(0.1)
+            val modelLabel = model.trim().ifBlank { provider.defaultModel }
+            val sizeText = String.format(java.util.Locale.ROOT, "%.1f КБ", kb)
+            Result.success(
+                "Готово: ${provider.shortName} ($modelLabel) · ${audio.container.extension.uppercase()} · $sizeText"
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun synthesizeOpenAiSpeech(
+        provider: NeuralTtsProvider,
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        text: String,
+        voice: String,
+        includeFormatAndVoice: Boolean
+    ): SynthesizedAudio {
+        val body = JSONObject().apply {
+            put("model", model)
+            put("input", text)
+            if (includeFormatAndVoice) {
+                put("response_format", "mp3")
+                if (voice.isNotBlank()) {
+                    put("voice", voice)
+                }
+            }
+        }.toString()
+
+        val reqBuilder = Request.Builder()
+            .url("$baseUrl/audio/speech")
+            .addHeader("Content-Type", "application/json; charset=utf-8")
+            .post(body.toRequestBody(JSON_TYPE))
+        if (apiKey.isNotBlank()) {
+            reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+        }
+        if (provider == NeuralTtsProvider.OPENROUTER) {
+            reqBuilder.addHeader("HTTP-Referer", "https://foliant.reader.app")
+            reqBuilder.addHeader("X-Title", "Foliant")
+        }
+
+        val call = client.newBuilder()
+            .readTimeout(TTS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .callTimeout(TTS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+            .newCall(reqBuilder.build())
+
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+
+        return try {
+            val response = call.execute()
+            response.use { resp ->
+                if (!resp.isSuccessful) {
+                    val userMsg = when (resp.code) {
+                        400 -> "Некорректный запрос к ${provider.shortName} TTS (400). Проверьте модель «$model» и голос."
+                        401 -> "Неверный API ключ ${provider.shortName} (401). Проверьте ключ в Профиле."
+                        402 -> "Недостаточно средств на балансе ${provider.shortName} (402)."
+                        403 -> "Доступ к озвучке ${provider.shortName} отклонён (403)."
+                        404 -> "Модель или эндпоинт /audio/speech не найден (${provider.shortName}, 404). Проверьте «$model»."
+                        429 -> "Превышен лимит запросов к ${provider.shortName} TTS (429). Попробуйте позже."
+                        500, 502, 503, 504 -> "Сервер ${provider.shortName} временно недоступен (${resp.code})."
+                        else -> "Ошибка ${provider.shortName} TTS (${resp.code})."
+                    }
+                    Log.w(TAG, "TTS HTTP ${resp.code} provider=${provider.name} model=$model")
+                    throw HttpStatusException(resp.code, userMsg)
+                }
+
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                if (bytes.isEmpty()) {
+                    throw IOException("${provider.shortName} вернул пустой аудиопоток.")
+                }
+                if (contentType.contains("application/json") || contentType.contains("text/")) {
+                    val preview = runCatching {
+                        JSONObject(String(bytes, Charsets.UTF_8))
+                            .optJSONObject("error")
+                            ?.optString("message")
+                            .orEmpty()
+                    }.getOrDefault("")
+                    val msg = preview.ifBlank {
+                        "Сервер ${provider.shortName} вернул текст вместо аудио. Проверьте поддержку /audio/speech для модели «$model»."
+                    }
+                    throw IOException(msg)
+                }
+
+                val detected = detectAudioContainer(contentType, bytes)
+                val finalBytes = if (detected == AudioContainer.PCM_24K &&
+                    bytes.size > 44 &&
+                    bytes[0] == 'R'.code.toByte() &&
+                    bytes[1] == 'I'.code.toByte() &&
+                    bytes[2] == 'F'.code.toByte() &&
+                    bytes[3] == 'F'.code.toByte()
+                ) {
+                    bytes.copyOfRange(44, bytes.size)
+                } else {
+                    bytes
+                }
+                SynthesizedAudio(pcmBytes = finalBytes, sampleRate = 24000, container = detected)
+            }
+        } catch (e: SocketTimeoutException) {
+            throw IOException("Истекло время ожидания аудио от ${provider.shortName}.", e)
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private fun detectAudioContainer(contentType: String, bytes: ByteArray): AudioContainer {
+        if (bytes.size >= 4) {
+            if (bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte()
+            ) return AudioContainer.WAV
+            if (bytes[0] == 'O'.code.toByte() && bytes[1] == 'g'.code.toByte() &&
+                bytes[2] == 'g'.code.toByte() && bytes[3] == 'S'.code.toByte()
+            ) return AudioContainer.OGG
+            if (bytes[0] == 'I'.code.toByte() && bytes[1] == 'D'.code.toByte() &&
+                bytes[2] == '3'.code.toByte()
+            ) return AudioContainer.MP3
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            if (b0 == 0xFF && (b1 and 0xE0) == 0xE0) return AudioContainer.MP3
+        }
+        return when {
+            contentType.contains("wav") -> AudioContainer.WAV
+            contentType.contains("ogg") || contentType.contains("opus") -> AudioContainer.OGG
+            contentType.contains("pcm") || contentType.contains("l16") -> AudioContainer.PCM_24K
+            else -> AudioContainer.MP3
+        }
+    }
 
     suspend fun synthesizeSpeechPcm(
         text: String,
         voiceName: String,
         style: TtsVoiceStyle,
-        preferredModel: String
+        preferredModel: String,
+        explicitApiKey: String = ""
     ): SynthesizedAudio = withContext(Dispatchers.IO) {
-        val geminiKey = requireGeminiKeyForTts()
+        val geminiKey = requireGeminiKeyForTts(explicitApiKey)
         val cleanText = text.trim().take(2400)
         if (cleanText.isEmpty()) {
             throw IllegalArgumentException("Пустой текст для озвучки.")

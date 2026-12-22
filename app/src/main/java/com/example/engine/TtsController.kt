@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
@@ -11,9 +12,12 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
 import com.example.data.AiCompanionService
+import com.example.data.AudioContainer
 import com.example.data.BlockKind
 import com.example.data.BookCompanionStore
+import com.example.data.DEFAULT_GEMINI_TTS_MODEL
 import com.example.data.GeminiSettingsStore
+import com.example.data.NeuralTtsProvider
 import com.example.data.TtsEngineMode
 import com.example.data.TtsPausePreset
 import com.example.data.TtsVoiceStyle
@@ -31,8 +35,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
+import kotlin.coroutines.resume
 
 private const val TAG = "TtsController"
 
@@ -58,6 +65,9 @@ data class TtsUiState(
     val speed: Float = 1.0f,
     val pitch: Float = 1.0f,
     val engineMode: TtsEngineMode = TtsEngineMode.SYSTEM_OFFLINE,
+    val neuralTtsProvider: NeuralTtsProvider = NeuralTtsProvider.GEMINI,
+    val neuralTtsModel: String = DEFAULT_GEMINI_TTS_MODEL,
+    val neuralTtsVoice: String = "Kore",
     val geminiVoiceName: String = "Kore",
     val geminiVoiceStyle: TtsVoiceStyle = TtsVoiceStyle.CALM_NARRATOR,
     val pausePreset: TtsPausePreset = TtsPausePreset.NATURAL,
@@ -73,6 +83,12 @@ data class TtsUiState(
     val neuralFallbackSuggested: Boolean = false
 )
 
+private data class CachedAudioClip(
+    val file: File?,
+    val bytes: ByteArray,
+    val container: AudioContainer
+)
+
 class TtsController(
     context: Context,
     private val settingsStore: GeminiSettingsStore? = null,
@@ -85,8 +101,9 @@ class TtsController(
 
     private var tts: TextToSpeech? = null
     private var audioTrack: AudioTrack? = null
+    private var mediaPlayer: MediaPlayer? = null
     private var neuralJob: Job? = null
-    private var prefetchJob: Deferred<ByteArray?>? = null
+    private var prefetchJob: Deferred<CachedAudioClip?>? = null
     private var prefetchedKey: String? = null
     private var sleepJob: Job? = null
 
@@ -101,6 +118,9 @@ class TtsController(
         settingsStore?.getTtsSettings()?.let { saved ->
             TtsUiState(
                 engineMode = saved.engineMode,
+                neuralTtsProvider = saved.neuralTtsProvider,
+                neuralTtsModel = saved.neuralTtsModel,
+                neuralTtsVoice = saved.neuralTtsVoice,
                 geminiVoiceName = saved.geminiVoiceName,
                 geminiVoiceStyle = saved.geminiVoiceStyle,
                 pausePreset = saved.pausePreset,
@@ -119,6 +139,21 @@ class TtsController(
             tts = TextToSpeech(appContext, this)
         }.onFailure { err ->
             _state.update { it.copy(errorMessage = err.localizedMessage ?: "TTS недоступен на устройстве.") }
+        }
+        settingsStore?.let { store ->
+            scope.launch {
+                store.ttsSettings.collect { saved ->
+                    _state.update { st ->
+                        st.copy(
+                            neuralTtsProvider = saved.neuralTtsProvider,
+                            neuralTtsModel = saved.neuralTtsModel,
+                            neuralTtsVoice = saved.neuralTtsVoice,
+                            geminiVoiceName = saved.geminiVoiceName,
+                            geminiVoiceStyle = saved.geminiVoiceStyle
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -331,6 +366,11 @@ class TtsController(
                 track.playbackParams = PlaybackParams().setSpeed(clamped).setPitch(_state.value.pitch)
             }
         }
+        mediaPlayer?.let { mp ->
+            runCatching {
+                mp.playbackParams = mp.playbackParams.setSpeed(clamped).setPitch(_state.value.pitch)
+            }
+        }
         if (_state.value.speaking && _state.value.engineMode == TtsEngineMode.SYSTEM_OFFLINE) {
             speakCurrent()
         }
@@ -343,6 +383,11 @@ class TtsController(
         audioTrack?.let { track ->
             runCatching {
                 track.playbackParams = PlaybackParams().setSpeed(_state.value.speed).setPitch(clamped)
+            }
+        }
+        mediaPlayer?.let { mp ->
+            runCatching {
+                mp.playbackParams = mp.playbackParams.setSpeed(_state.value.speed).setPitch(clamped)
             }
         }
         if (_state.value.speaking && _state.value.engineMode == TtsEngineMode.SYSTEM_OFFLINE) {
@@ -369,11 +414,42 @@ class TtsController(
         }
     }
 
+    fun setNeuralTtsProvider(provider: NeuralTtsProvider) {
+        if (provider == _state.value.neuralTtsProvider) return
+        val wasActive = _state.value.speaking || _state.value.buffering
+        stopActivePlaybackOnly()
+        cancelPrefetch()
+        settingsStore?.selectNeuralTtsProvider(provider)
+        val updated = settingsStore?.getTtsSettings()
+        _state.update {
+            it.copy(
+                neuralTtsProvider = provider,
+                neuralTtsModel = updated?.neuralTtsModel ?: provider.defaultModel,
+                neuralTtsVoice = updated?.neuralTtsVoice ?: provider.defaultVoice,
+                errorMessage = null,
+                neuralFallbackSuggested = false,
+                buffering = false
+            )
+        }
+        if (wasActive && _state.value.engineMode == TtsEngineMode.NEURAL_GEMINI && items.isNotEmpty()) {
+            speakCurrent()
+        }
+    }
+
     fun setGeminiVoice(voiceName: String) {
         settingsStore?.updateTtsSettings { it.copy(geminiVoiceName = voiceName) }
         cancelPrefetch()
-        _state.update { it.copy(geminiVoiceName = voiceName, errorMessage = null) }
-        if ((_state.value.speaking || _state.value.buffering) && _state.value.engineMode == TtsEngineMode.NEURAL_GEMINI) {
+        _state.update {
+            it.copy(
+                geminiVoiceName = voiceName,
+                neuralTtsVoice = if (it.neuralTtsProvider == NeuralTtsProvider.GEMINI) voiceName else it.neuralTtsVoice,
+                errorMessage = null
+            )
+        }
+        if ((_state.value.speaking || _state.value.buffering) &&
+            _state.value.engineMode == TtsEngineMode.NEURAL_GEMINI &&
+            _state.value.neuralTtsProvider == NeuralTtsProvider.GEMINI
+        ) {
             speakCurrent()
         }
     }
@@ -382,7 +458,10 @@ class TtsController(
         settingsStore?.updateTtsSettings { it.copy(geminiVoiceStyle = style) }
         cancelPrefetch()
         _state.update { it.copy(geminiVoiceStyle = style, errorMessage = null) }
-        if ((_state.value.speaking || _state.value.buffering) && _state.value.engineMode == TtsEngineMode.NEURAL_GEMINI) {
+        if ((_state.value.speaking || _state.value.buffering) &&
+            _state.value.engineMode == TtsEngineMode.NEURAL_GEMINI &&
+            _state.value.neuralTtsProvider == NeuralTtsProvider.GEMINI
+        ) {
             speakCurrent()
         }
     }
@@ -498,6 +577,7 @@ class TtsController(
         neuralJob?.cancel()
         neuralJob = null
         releaseAudioTrack()
+        releaseMediaPlayer()
         tts?.stop()
     }
 
@@ -517,6 +597,15 @@ class TtsController(
                 track.stop()
             }
             runCatching { track.release() }
+        }
+    }
+
+    private fun releaseMediaPlayer() {
+        val mp = mediaPlayer
+        mediaPlayer = null
+        if (mp != null) {
+            runCatching { if (mp.isPlaying) mp.stop() }
+            runCatching { mp.release() }
         }
     }
 
@@ -635,33 +724,57 @@ class TtsController(
         }
     }
 
-    // --- Gemini Neural Russian TTS with caching & next-paragraph prefetch ---
+    // --- Multi-provider Neural Russian TTS with caching & next-paragraph prefetch ---
 
     private fun speakWithGeminiNeural(item: TtsParagraphItem, token: Long) {
         val service = companionService ?: return
         val st = _state.value
-        val model = settingsStore?.getTtsSettings()?.geminiTtsModel ?: "gemini-3.8-flash-tts"
+        val saved = settingsStore?.getTtsSettings()
+        val provider = saved?.neuralTtsProvider ?: st.neuralTtsProvider
+        val model = saved?.neuralTtsModel?.ifBlank { provider.defaultModel } ?: provider.defaultModel
+        val voiceName = if (provider == NeuralTtsProvider.GEMINI) {
+            saved?.geminiVoiceName?.ifBlank { "Kore" } ?: st.geminiVoiceName
+        } else {
+            saved?.neuralTtsVoice.orEmpty()
+        }
+        val style = saved?.geminiVoiceStyle ?: st.geminiVoiceStyle
+        val customBaseUrl = saved?.neuralTtsCustomBaseUrl.orEmpty()
         val text = RussianTtsProsody.normalizeForRussianSpeech(item.text).ifBlank { item.text.trim() }
-        val cacheKey = "$currentBookId|$model|${st.geminiVoiceName}|${st.geminiVoiceStyle.name}|$text"
+        val cacheModelKey = buildNeuralTtsCacheModelKey(provider, customBaseUrl, model)
+        val styleKey = buildNeuralTtsStyleKey(provider, style)
+        val cacheKey = "$currentBookId|$cacheModelKey|$voiceName|$styleKey|$text"
 
         neuralJob = scope.launch {
-            _state.update { it.copy(buffering = true, errorMessage = null, neuralFallbackSuggested = false) }
+            _state.update {
+                it.copy(
+                    buffering = true,
+                    errorMessage = null,
+                    neuralFallbackSuggested = false,
+                    neuralTtsProvider = provider,
+                    neuralTtsModel = model,
+                    neuralTtsVoice = voiceName
+                )
+            }
             try {
-                val pcmBytes = if (prefetchedKey == cacheKey && prefetchJob != null) {
+                val clip = if (prefetchedKey == cacheKey && prefetchJob != null) {
                     val result = prefetchJob?.await()
                     cancelPrefetch()
                     result
                 } else {
-                    loadOrSynthesizeAudio(service, model, st.geminiVoiceName, st.geminiVoiceStyle, text)
-                } ?: throw IllegalStateException("Не удалось получить аудио от Gemini.")
+                    loadOrSynthesizeAudio(service, provider, cacheModelKey, model, voiceName, style, styleKey, customBaseUrl, text)
+                } ?: throw IllegalStateException("Не удалось получить аудио от ${provider.shortName}.")
 
                 if (token != playbackToken || !isActive) return@launch
 
                 // Start prefetching next paragraph while current plays
-                schedulePrefetchForNext(model, st.geminiVoiceName, st.geminiVoiceStyle)
+                schedulePrefetchForNext(provider, cacheModelKey, model, voiceName, style, styleKey, customBaseUrl)
 
                 _state.update { it.copy(buffering = false, speaking = true) }
-                playPcm24k(pcmBytes, token)
+                if (clip.container == AudioContainer.PCM_24K) {
+                    playPcm24k(clip.bytes, token)
+                } else {
+                    playEncodedAudio(clip, token)
+                }
 
                 if (token != playbackToken || !isActive) return@launch
                 val pauseMs = st.pausePreset.paragraphPauseMs
@@ -673,13 +786,13 @@ class TtsController(
                 throw e
             } catch (e: Exception) {
                 if (token != playbackToken) return@launch
-                Log.w(TAG, "Gemini neural TTS error", e)
+                Log.w(TAG, "Neural TTS error (${provider.name})", e)
                 _state.update {
                     it.copy(
                         speaking = false,
                         buffering = false,
                         paused = true,
-                        errorMessage = e.localizedMessage ?: "Ошибка нейро-озвучки Gemini.",
+                        errorMessage = e.localizedMessage ?: "Ошибка нейро-озвучки (${provider.shortName}).",
                         neuralFallbackSuggested = true
                     )
                 }
@@ -687,41 +800,120 @@ class TtsController(
         }
     }
 
-    private fun schedulePrefetchForNext(model: String, voiceName: String, style: TtsVoiceStyle) {
+    private fun schedulePrefetchForNext(
+        provider: NeuralTtsProvider,
+        cacheModelKey: String,
+        model: String,
+        voiceName: String,
+        style: TtsVoiceStyle,
+        styleKey: String,
+        customBaseUrl: String
+    ) {
         val nextItem = items.getOrNull(currentIndex + 1) ?: return
         val nextText = RussianTtsProsody.normalizeForRussianSpeech(nextItem.text).ifBlank { nextItem.text.trim() }
         if (nextText.isBlank()) return
-        val key = "$currentBookId|$model|$voiceName|${style.name}|$nextText"
+        val key = "$currentBookId|$cacheModelKey|$voiceName|$styleKey|$nextText"
         if (prefetchedKey == key) return
         cancelPrefetch()
         val service = companionService ?: return
         prefetchedKey = key
         prefetchJob = scope.async(Dispatchers.IO) {
-            runCatching { loadOrSynthesizeAudio(service, model, voiceName, style, nextText) }.getOrNull()
+            runCatching {
+                loadOrSynthesizeAudio(service, provider, cacheModelKey, model, voiceName, style, styleKey, customBaseUrl, nextText)
+            }.getOrNull()
         }
     }
 
     private suspend fun loadOrSynthesizeAudio(
         service: AiCompanionService,
+        provider: NeuralTtsProvider,
+        cacheModelKey: String,
         model: String,
         voiceName: String,
         style: TtsVoiceStyle,
+        styleKey: String,
+        customBaseUrl: String,
         text: String
-    ): ByteArray = withContext(Dispatchers.IO) {
-        val cacheFile = companionStore?.audioCacheFile(currentBookId, model, voiceName, style.name, text)
-        if (cacheFile != null) {
-            companionStore.readCachedAudio(cacheFile)?.let { return@withContext it }
+    ): CachedAudioClip = withContext(Dispatchers.IO) {
+        companionStore?.findCachedAudio(currentBookId, cacheModelKey, voiceName, styleKey, text)?.let { (file, container) ->
+            val bytes = companionStore.readCachedAudio(file)
+            if (bytes != null) {
+                return@withContext CachedAudioClip(file = file, bytes = bytes, container = container)
+            }
         }
-        val audio = service.synthesizeSpeechPcm(
+        val audio = service.synthesizeSpeech(
+            provider = provider,
             text = text,
+            model = model,
             voiceName = voiceName,
             style = style,
-            preferredModel = model
+            customBaseUrl = customBaseUrl
+        )
+        val cacheFile = companionStore?.audioCacheFile(
+            bookId = currentBookId,
+            model = cacheModelKey,
+            voiceName = voiceName,
+            styleId = styleKey,
+            text = text,
+            extension = audio.container.extension
         )
         if (cacheFile != null) {
             companionStore.saveCachedAudio(cacheFile, audio.pcmBytes)
         }
-        audio.pcmBytes
+        CachedAudioClip(file = cacheFile, bytes = audio.pcmBytes, container = audio.container)
+    }
+
+    private suspend fun playEncodedAudio(clip: CachedAudioClip, token: Long) {
+        val tempFile = if (clip.file == null || !clip.file.exists()) {
+            withContext(Dispatchers.IO) {
+                File.createTempFile("foliant_tts_", ".${clip.container.extension}", appContext.cacheDir).apply {
+                    writeBytes(clip.bytes)
+                }
+            }
+        } else null
+        val sourceFile = clip.file?.takeIf { it.exists() } ?: tempFile ?: return
+
+        try {
+            suspendCancellableCoroutine<Unit> { cont ->
+                val mp = MediaPlayer()
+                mediaPlayer = mp
+                cont.invokeOnCancellation {
+                    if (mediaPlayer === mp) releaseMediaPlayer() else runCatching { mp.release() }
+                }
+                try {
+                    mp.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    mp.setDataSource(sourceFile.absolutePath)
+                    mp.setOnCompletionListener {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+                    mp.setOnErrorListener { _, _, _ ->
+                        if (cont.isActive) cont.resume(Unit)
+                        true
+                    }
+                    mp.prepare()
+                    if (token != playbackToken) {
+                        if (cont.isActive) cont.resume(Unit)
+                        return@suspendCancellableCoroutine
+                    }
+                    runCatching {
+                        val st = _state.value
+                        mp.playbackParams = mp.playbackParams.setSpeed(st.speed).setPitch(st.pitch)
+                    }
+                    mp.start()
+                } catch (e: Exception) {
+                    if (mediaPlayer === mp) releaseMediaPlayer() else runCatching { mp.release() }
+                    if (cont.isActive) cont.resume(Unit)
+                }
+            }
+        } finally {
+            releaseMediaPlayer()
+            tempFile?.let { runCatching { it.delete() } }
+        }
     }
 
     private suspend fun playPcm24k(pcmBytes: ByteArray, token: Long) = withContext(Dispatchers.IO) {

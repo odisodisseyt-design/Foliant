@@ -79,11 +79,27 @@ class BookCompanionStore(context: Context) {
         model: String,
         voiceName: String,
         styleId: String,
-        text: String
+        text: String,
+        extension: String = "pcm"
     ): File {
         val dir = File(ttsCacheDir, safeId(bookId)).apply { mkdirs() }
         val hash = sha256("$model|$voiceName|$styleId|${text.trim()}").take(24)
-        return File(dir, "$hash.pcm")
+        val safeExt = extension.lowercase().replace(Regex("[^a-z0-9]"), "").ifBlank { "pcm" }
+        return File(dir, "$hash.$safeExt")
+    }
+
+    fun findCachedAudio(
+        bookId: String,
+        model: String,
+        voiceName: String,
+        styleId: String,
+        text: String
+    ): Pair<File, AudioContainer>? {
+        AudioContainer.entries.forEach { container ->
+            val file = audioCacheFile(bookId, model, voiceName, styleId, text, container.extension)
+            if (file.exists() && file.length() > 64L) return file to container
+        }
+        return null
     }
 
     fun readCachedAudio(file: File): ByteArray? =

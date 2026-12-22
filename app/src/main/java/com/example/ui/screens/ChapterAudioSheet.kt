@@ -1,0 +1,609 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.AiCompanionService
+import com.example.data.BookCompanionData
+import com.example.data.BookRecord
+import com.example.data.GeminiSettingsStore
+import com.example.data.NeuralTtsProvider
+import com.example.data.ParsedBook
+import com.example.data.TtsEngineMode
+import com.example.engine.BookAudioProgress
+import com.example.engine.BookParsers
+import com.example.engine.BookStorage
+import com.example.engine.ChapterAudioManager
+import com.example.engine.ChapterAudioStatus
+import com.example.engine.TtsController
+import com.example.ui.theme.LiterataFontFamily
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/**
+ * Dedicated sheet for choosing voice operator/model and generating chapter-by-chapter
+ * audiobook audio. Ready chapters become playable immediately while subsequent chapters
+ * continue synthesizing. Works both on a book card in LibraryScreen and inside ReaderScreen.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChapterAudioSheet(
+    book: BookRecord,
+    initialChapterIndex: Int,
+    geminiSettingsStore: GeminiSettingsStore,
+    companionService: AiCompanionService,
+    chapterAudioManager: ChapterAudioManager,
+    ttsController: TtsController,
+    bookStorage: BookStorage,
+    parsedBookPreloaded: ParsedBook? = null,
+    companionData: BookCompanionData? = null,
+    onShowMessage: (String) -> Unit,
+    onOpenBookAtChapter: ((Int) -> Unit)? = null,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val ttsSettings by geminiSettingsStore.ttsSettings.collectAsState()
+    val ttsState by ttsController.state.collectAsState()
+    val progressMap by chapterAudioManager.progressMap.collectAsState()
+
+    var parsedBook by remember(book.id, parsedBookPreloaded) { mutableStateOf(parsedBookPreloaded) }
+    var parseError by remember(book.id) { mutableStateOf<String?>(null) }
+    var startChapter by remember(book.id, initialChapterIndex) { mutableIntStateOf(initialChapterIndex.coerceAtLeast(0)) }
+    var chapterDropdownOpen by remember { mutableStateOf(false) }
+    var showOperatorSettings by remember { mutableStateOf(false) }
+
+    LaunchedEffect(book.id, parsedBookPreloaded) {
+        if (parsedBookPreloaded != null) {
+            parsedBook = parsedBookPreloaded
+            return@LaunchedEffect
+        }
+        val file = bookStorage.getBookFile(book.localFileName)
+        if (file == null) {
+            parseError = "Файл книги не найден на устройстве."
+            return@LaunchedEffect
+        }
+        runCatching {
+            withContext(Dispatchers.IO) {
+                BookParsers.parseFile(file, book.bookFormat, book.title)
+            }
+        }.onSuccess { parsed ->
+            parsedBook = parsed
+            startChapter = startChapter.coerceIn(0, (parsed.chapters.size - 1).coerceAtLeast(0))
+        }.onFailure { err ->
+            parseError = err.localizedMessage ?: "Не удалось прочитать главы книги."
+        }
+    }
+
+    LaunchedEffect(
+        parsedBook,
+        ttsSettings.neuralTtsProvider,
+        ttsSettings.neuralTtsModel,
+        ttsSettings.neuralTtsVoice,
+        ttsSettings.geminiVoiceName,
+        ttsSettings.geminiVoiceStyle,
+        companionData?.displayMode
+    ) {
+        val parsed = parsedBook ?: return@LaunchedEffect
+        if (!parsed.isPdf) {
+            chapterAudioManager.inspectBookChapters(book.id, parsed, companionData)
+        }
+    }
+
+    val bookProgress: BookAudioProgress? = progressMap[book.id]
+    val activeProvider = ttsSettings.neuralTtsProvider
+    val activeModel = ttsSettings.neuralTtsModel.ifBlank { activeProvider.defaultModel }
+    val isReadyProvider = geminiSettingsStore.isNeuralTtsProviderConfigured(activeProvider)
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(
+                    Icons.Rounded.Headphones,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Озвучка книги",
+                        fontFamily = LiterataFontFamily,
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = book.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (onOpenBookAtChapter != null) {
+                    TextButton(
+                        onClick = {
+                            onOpenBookAtChapter(startChapter)
+                            onDismiss()
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Icon(Icons.Rounded.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Читать")
+                    }
+                }
+            }
+
+            // Engine mode toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TtsEngineMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = ttsState.engineMode == mode,
+                        onClick = { ttsController.setEngineMode(mode) },
+                        label = { Text(mode.label) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("sheet_tts_mode_${mode.name.lowercase()}")
+                    )
+                }
+            }
+
+            // Operator & model quick selector
+            Text("Оператор озвучки", style = MaterialTheme.typography.labelMedium)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                NeuralTtsProvider.entries.forEach { provider ->
+                    val selected = activeProvider == provider
+                    val configured = geminiSettingsStore.isNeuralTtsProviderConfigured(provider)
+                    FilterChip(
+                        selected = selected,
+                        onClick = { ttsController.setNeuralTtsProvider(provider) },
+                        label = { Text(provider.shortName) },
+                        leadingIcon = if (configured) {
+                            {
+                                Icon(
+                                    Icons.Rounded.CheckCircle,
+                                    contentDescription = "Настроен",
+                                    tint = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        } else null,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { showOperatorSettings = !showOperatorSettings }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.Tune,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${activeProvider.shortName} · ${activeModel.ifBlank { "выберите модель" }}",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (isReadyProvider) {
+                                "Ключ и модель готовы · нажмите, чтобы изменить"
+                            } else {
+                                "Нужен ключ или адрес сервера · нажмите, чтобы настроить"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isReadyProvider) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Icon(
+                        imageVector = if (showOperatorSettings) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (showOperatorSettings) "Скрыть настройки оператора" else "Открыть настройки оператора"
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = showOperatorSettings) {
+                NeuralTtsSettingsCard(
+                    geminiSettingsStore = geminiSettingsStore,
+                    companionService = companionService,
+                    onShowMessage = onShowMessage
+                )
+            }
+
+            HorizontalDivider()
+
+            val parsed = parsedBook
+            when {
+                parseError != null -> {
+                    Text(
+                        text = parseError.orEmpty(),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                parsed == null -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    ) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Text("Читаем список глав…", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                parsed.isPdf -> {
+                    Text(
+                        text = "Поглавная нейро-озвучка доступна для EPUB, FB2, TXT и Markdown.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                else -> {
+                    // Chapter start picker
+                    val chapters = parsed.chapters
+                    val safeStart = startChapter.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+                    val startLabel = chapters.getOrNull(safeStart)?.let {
+                        "Гл. ${safeStart + 1}: ${it.title.ifBlank { "Без названия" }}"
+                    } ?: "Глава 1"
+
+                    Text("С какой главы озвучивать", style = MaterialTheme.typography.labelMedium)
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { chapterDropdownOpen = true },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("chapter_audio_start_picker")
+                        ) {
+                            Text(
+                                text = startLabel,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(Icons.Rounded.ExpandMore, contentDescription = "Выбрать главу")
+                        }
+                        DropdownMenu(
+                            expanded = chapterDropdownOpen,
+                            onDismissRequest = { chapterDropdownOpen = false }
+                        ) {
+                            chapters.forEachIndexed { idx, ch ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            "Гл. ${idx + 1}: ${ch.title.ifBlank { "Без названия" }}",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    onClick = {
+                                        startChapter = idx
+                                        chapterDropdownOpen = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    // Main action buttons
+                    val isRunning = bookProgress?.running == true
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (isRunning) {
+                            OutlinedButton(
+                                onClick = { chapterAudioManager.stopGenerating(book.id) },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("chapter_audio_stop_button")
+                            ) {
+                                Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Остановить")
+                            }
+                        } else {
+                            Button(
+                                onClick = {
+                                    if (!isReadyProvider) {
+                                        showOperatorSettings = true
+                                        onShowMessage("Сначала укажите ключ или адрес для ${activeProvider.shortName}.")
+                                        return@Button
+                                    }
+                                    chapterAudioManager.startGenerating(
+                                        book = book,
+                                        parsedBook = parsed,
+                                        startChapterIndex = safeStart,
+                                        companionData = companionData
+                                    )
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("chapter_audio_generate_button")
+                            ) {
+                                Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Озвучить по главам")
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                chapterAudioManager.playChapterNow(
+                                    book = book,
+                                    parsedBook = parsed,
+                                    chapterIndex = safeStart,
+                                    companionData = companionData,
+                                    ttsController = ttsController
+                                )
+                                onOpenBookAtChapter?.invoke(safeStart)
+                                onDismiss()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("chapter_audio_listen_button")
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Слушать")
+                        }
+                    }
+
+                    // Live generation status banner
+                    val bp = bookProgress
+                    if (bp != null && (bp.statusText.isNotBlank() || bp.errorMessage != null)) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (bp.errorMessage != null) {
+                                MaterialTheme.colorScheme.errorContainer
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = bp.errorMessage ?: bp.statusText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (bp.errorMessage != null) {
+                                        MaterialTheme.colorScheme.onErrorContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    }
+                                )
+                                if (bp.running) {
+                                    val activeCh = bp.chapters.getOrNull(bp.activeChapterIndex)
+                                    val frac = if (activeCh != null && activeCh.totalParagraphs > 0) {
+                                        activeCh.doneParagraphs.toFloat() / activeCh.totalParagraphs.toFloat()
+                                    } else 0f
+                                    LinearProgressIndicator(
+                                        progress = { frac.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth().height(5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Chapter list with instant Play on ready chapters
+                    val chapterStates = bp?.chapters
+                    Text(
+                        text = "Главы (${chapters.size})",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        chapters.forEachIndexed { idx, ch ->
+                            val st = chapterStates?.getOrNull(idx)
+                            val status = st?.status ?: ChapterAudioStatus.NONE
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = when (status) {
+                                    ChapterAudioStatus.READY -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                                    ChapterAudioStatus.GENERATING -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                    ChapterAudioStatus.ERROR -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                                    else -> MaterialTheme.colorScheme.surfaceContainerLow
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Гл. ${idx + 1}. ${ch.title.ifBlank { "Без названия" }}",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val sub = when (status) {
+                                            ChapterAudioStatus.READY -> "Готова — можно слушать сразу"
+                                            ChapterAudioStatus.GENERATING -> "Озвучивается: ${st?.doneParagraphs ?: 0}/${st?.totalParagraphs ?: 0} абз."
+                                            ChapterAudioStatus.QUEUED -> "В очереди"
+                                            ChapterAudioStatus.ERROR -> st?.errorMessage ?: "Ошибка озвучки"
+                                            ChapterAudioStatus.NONE -> {
+                                                val done = st?.doneParagraphs ?: 0
+                                                val total = st?.totalParagraphs ?: 0
+                                                if (done > 0 && total > 0) "В кэше: $done/$total абз." else "Не озвучена"
+                                            }
+                                        }
+                                        Text(
+                                            text = sub,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = when (status) {
+                                                ChapterAudioStatus.READY -> MaterialTheme.colorScheme.secondary
+                                                ChapterAudioStatus.ERROR -> MaterialTheme.colorScheme.error
+                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    when (status) {
+                                        ChapterAudioStatus.READY -> {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    chapterAudioManager.playChapterNow(
+                                                        book = book,
+                                                        parsedBook = parsed,
+                                                        chapterIndex = idx,
+                                                        companionData = companionData,
+                                                        ttsController = ttsController,
+                                                        forceEngineMode = TtsEngineMode.NEURAL_GEMINI
+                                                    )
+                                                    onShowMessage("Воспроизведение главы ${idx + 1}")
+                                                },
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("play_ready_chapter_$idx")
+                                            ) {
+                                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Слушать")
+                                            }
+                                        }
+                                        ChapterAudioStatus.GENERATING -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(20.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                        }
+                                        ChapterAudioStatus.ERROR -> {
+                                            Icon(
+                                                Icons.Rounded.ErrorOutline,
+                                                contentDescription = "Ошибка",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                        else -> {
+                                            TextButton(
+                                                onClick = {
+                                                    startChapter = idx
+                                                    chapterAudioManager.playChapterNow(
+                                                        book = book,
+                                                        parsedBook = parsed,
+                                                        chapterIndex = idx,
+                                                        companionData = companionData,
+                                                        ttsController = ttsController
+                                                    )
+                                                    onShowMessage("Запущена глава ${idx + 1}")
+                                                },
+                                                modifier = Modifier.heightIn(min = 48.dp)
+                                            ) {
+                                                Text("Вкл.")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

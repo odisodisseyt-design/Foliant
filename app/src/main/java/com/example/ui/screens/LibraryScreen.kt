@@ -36,11 +36,13 @@ import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sort
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -81,9 +83,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.AiCompanionService
 import com.example.data.BookFormat
+import com.example.data.BookOpenAction
 import com.example.data.BookRecord
 import com.example.data.BookStatus
+import com.example.data.GeminiSettingsStore
+import com.example.engine.ChapterAudioManager
+import com.example.engine.TtsController
 import com.example.ui.components.BookCoverArt
 import com.example.ui.state.UiState
 import com.example.ui.theme.LiterataFontFamily
@@ -110,7 +117,12 @@ private val SUPPORTED_MIME_TYPES = arrayOf(
 fun LibraryScreen(
     viewModel: MainViewModel,
     onOpenBook: (BookRecord) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    geminiSettingsStore: GeminiSettingsStore? = null,
+    companionService: AiCompanionService? = null,
+    chapterAudioManager: ChapterAudioManager? = null,
+    ttsController: TtsController? = null,
+    onOpenBookWithAction: ((BookRecord, BookOpenAction) -> Unit)? = null
 ) {
     val booksUiState by viewModel.booksState.collectAsState()
     val selectedFilter by viewModel.selectedFilter.collectAsState()
@@ -125,6 +137,36 @@ fun LibraryScreen(
     var showSortMenu by remember { mutableStateOf(false) }
     var relinkTarget by remember { mutableStateOf<BookRecord?>(null) }
     var deleteTarget by remember { mutableStateOf<BookRecord?>(null) }
+    var audioSheetBook by remember { mutableStateOf<BookRecord?>(null) }
+
+    val openAudioForBook: (BookRecord) -> Unit = { book ->
+        val hasLocal = viewModel.bookStorage.getBookFile(book.localFileName) != null
+        if (!hasLocal) {
+            relinkTarget = book
+        } else if (
+            geminiSettingsStore != null &&
+            companionService != null &&
+            chapterAudioManager != null &&
+            ttsController != null
+        ) {
+            audioSheetBook = book
+        } else if (onOpenBookWithAction != null) {
+            onOpenBookWithAction(book, BookOpenAction.OPEN_AUDIO)
+        } else {
+            onOpenBook(book)
+        }
+    }
+
+    val openTranslateForBook: (BookRecord) -> Unit = { book ->
+        val hasLocal = viewModel.bookStorage.getBookFile(book.localFileName) != null
+        if (!hasLocal) {
+            relinkTarget = book
+        } else if (onOpenBookWithAction != null) {
+            onOpenBookWithAction(book, BookOpenAction.TRANSLATE_ALL)
+        } else {
+            onOpenBook(book)
+        }
+    }
 
     val multiImportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -380,6 +422,20 @@ fun LibraryScreen(
                                                     relinkTarget = hb
                                                     relinkLauncher.launch(SUPPORTED_MIME_TYPES)
                                                 }
+                                            },
+                                            onAudio = {
+                                                if (hasLocal) openAudioForBook(hb)
+                                                else {
+                                                    relinkTarget = hb
+                                                    relinkLauncher.launch(SUPPORTED_MIME_TYPES)
+                                                }
+                                            },
+                                            onTranslate = {
+                                                if (hasLocal) openTranslateForBook(hb)
+                                                else {
+                                                    relinkTarget = hb
+                                                    relinkLauncher.launch(SUPPORTED_MIME_TYPES)
+                                                }
                                             }
                                         )
                                     }
@@ -392,6 +448,20 @@ fun LibraryScreen(
                                         hasLocalFile = hasLocal,
                                         onOpen = {
                                             if (hasLocal) onOpenBook(book)
+                                            else {
+                                                relinkTarget = book
+                                                relinkLauncher.launch(SUPPORTED_MIME_TYPES)
+                                            }
+                                        },
+                                        onAudio = {
+                                            if (hasLocal) openAudioForBook(book)
+                                            else {
+                                                relinkTarget = book
+                                                relinkLauncher.launch(SUPPORTED_MIME_TYPES)
+                                            }
+                                        },
+                                        onTranslate = {
+                                            if (hasLocal) openTranslateForBook(book)
                                             else {
                                                 relinkTarget = book
                                                 relinkLauncher.launch(SUPPORTED_MIME_TYPES)
@@ -426,6 +496,20 @@ fun LibraryScreen(
                                                     relinkTarget = hb
                                                     relinkLauncher.launch(SUPPORTED_MIME_TYPES)
                                                 }
+                                            },
+                                            onAudio = {
+                                                if (hasLocal) openAudioForBook(hb)
+                                                else {
+                                                    relinkTarget = hb
+                                                    relinkLauncher.launch(SUPPORTED_MIME_TYPES)
+                                                }
+                                            },
+                                            onTranslate = {
+                                                if (hasLocal) openTranslateForBook(hb)
+                                                else {
+                                                    relinkTarget = hb
+                                                    relinkLauncher.launch(SUPPORTED_MIME_TYPES)
+                                                }
                                             }
                                         )
                                     }
@@ -438,6 +522,20 @@ fun LibraryScreen(
                                         hasLocalFile = hasLocal,
                                         onOpen = {
                                             if (hasLocal) onOpenBook(book)
+                                            else {
+                                                relinkTarget = book
+                                                relinkLauncher.launch(SUPPORTED_MIME_TYPES)
+                                            }
+                                        },
+                                        onAudio = {
+                                            if (hasLocal) openAudioForBook(book)
+                                            else {
+                                                relinkTarget = book
+                                                relinkLauncher.launch(SUPPORTED_MIME_TYPES)
+                                            }
+                                        },
+                                        onTranslate = {
+                                            if (hasLocal) openTranslateForBook(book)
                                             else {
                                                 relinkTarget = book
                                                 relinkLauncher.launch(SUPPORTED_MIME_TYPES)
@@ -530,6 +628,37 @@ fun LibraryScreen(
                     Text("Отмена")
                 }
             }
+        )
+    }
+
+    // Chapter-by-chapter audio & operator selector sheet
+    val activeAudioBook = audioSheetBook
+    if (
+        activeAudioBook != null &&
+        geminiSettingsStore != null &&
+        companionService != null &&
+        chapterAudioManager != null &&
+        ttsController != null
+    ) {
+        ChapterAudioSheet(
+            book = activeAudioBook,
+            initialChapterIndex = activeAudioBook.currentChapterIndex.toInt().coerceAtLeast(0),
+            geminiSettingsStore = geminiSettingsStore,
+            companionService = companionService,
+            chapterAudioManager = chapterAudioManager,
+            ttsController = ttsController,
+            bookStorage = viewModel.bookStorage,
+            onShowMessage = { msg -> viewModel.showToast(msg) },
+            onOpenBookAtChapter = { chapterIndex ->
+                audioSheetBook = null
+                onOpenBook(
+                    activeAudioBook.copy(
+                        currentChapterIndex = chapterIndex.toLong(),
+                        currentParagraphIndex = 0L
+                    )
+                )
+            },
+            onDismiss = { audioSheetBook = null }
         )
     }
 
@@ -642,7 +771,9 @@ private fun HeroReadingCard(
     book: BookRecord,
     coverFile: java.io.File?,
     hasLocalFile: Boolean,
-    onOpen: () -> Unit
+    onOpen: () -> Unit,
+    onAudio: () -> Unit,
+    onTranslate: () -> Unit
 ) {
     val pct = book.progressPercent.roundToInt().coerceIn(0, 100)
     Surface(
@@ -654,71 +785,108 @@ private fun HeroReadingCard(
             .clickable(onClick = onOpen)
             .testTag("hero_reading_card")
     ) {
-        Row(
-            modifier = Modifier.padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            BookCoverArt(
-                book = book,
-                coverFile = coverFile,
-                modifier = Modifier.width(82.dp)
-            )
-            Spacer(Modifier.width(16.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (pct > 0) "ПРОДОЛЖИТЬ ЧТЕНИЕ" else "НАЧАТЬ ЧТЕНИЕ",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        color = MaterialTheme.colorScheme.primary,
-                        letterSpacing = 1.sp
-                    )
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                BookCoverArt(
+                    book = book,
+                    coverFile = coverFile,
+                    modifier = Modifier.width(82.dp)
                 )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = book.title,
-                    fontFamily = LiterataFontFamily,
-                    fontSize = 19.sp,
-                    lineHeight = 23.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (book.author.isNotBlank()) {
+                Spacer(Modifier.width(16.dp))
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = book.author,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        text = if (pct > 0) "ПРОДОЛЖИТЬ ЧТЕНИЕ" else "НАЧАТЬ ЧТЕНИЕ",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = MaterialTheme.colorScheme.primary,
+                            letterSpacing = 1.sp
+                        )
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = book.title,
+                        fontFamily = LiterataFontFamily,
+                        fontSize = 19.sp,
+                        lineHeight = 23.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (book.author.isNotBlank()) {
+                        Text(
+                            text = book.author,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    LinearProgressIndicator(
+                        progress = { (book.progressPercent / 100.0).toFloat().coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (hasLocalFile) "$pct% • гл. ${book.currentChapterIndex + 1} из ${book.totalChapters}"
+                            else "Привяжите файл книги",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (hasLocalFile) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
+                        )
+                        Icon(
+                            imageVector = if (hasLocalFile) Icons.Rounded.MenuBook else Icons.Rounded.Link,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
-                Spacer(Modifier.height(12.dp))
-                LinearProgressIndicator(
-                    progress = { (book.progressPercent / 100.0).toFloat().coerceIn(0f, 1f) },
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onAudio,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(5.dp)
-                        .clip(RoundedCornerShape(4.dp)),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.outlineVariant
-                )
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("hero_book_audio_btn")
                 ) {
-                    Text(
-                        text = if (hasLocalFile) "$pct% • гл. ${book.currentChapterIndex + 1} из ${book.totalChapters}"
-                        else "Привяжите файл книги",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (hasLocalFile) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
-                    )
                     Icon(
-                        imageVector = if (hasLocalFile) Icons.Rounded.MenuBook else Icons.Rounded.Link,
+                        Icons.Rounded.Headphones,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(18.dp)
                     )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Озвучить", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onTranslate,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("hero_book_translate_btn")
+                ) {
+                    Icon(
+                        Icons.Rounded.Translate,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Перевести", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -731,6 +899,8 @@ private fun BookGridCard(
     coverFile: java.io.File?,
     hasLocalFile: Boolean,
     onOpen: () -> Unit,
+    onAudio: () -> Unit,
+    onTranslate: () -> Unit,
     onToggleFav: () -> Unit,
     onDelete: () -> Unit,
     onRelink: () -> Unit
@@ -804,6 +974,16 @@ private fun BookGridCard(
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                     DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Rounded.Headphones, contentDescription = null) },
+                        text = { Text("Озвучить по главам") },
+                        onClick = { menuOpen = false; onAudio() }
+                    )
+                    DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Rounded.Translate, contentDescription = null) },
+                        text = { Text("Перевести книгу") },
+                        onClick = { menuOpen = false; onTranslate() }
+                    )
+                    DropdownMenuItem(
                         leadingIcon = {
                             Icon(
                                 if (book.favorite) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
@@ -838,12 +1018,40 @@ private fun BookGridCard(
             color = MaterialTheme.colorScheme.primary,
             trackColor = MaterialTheme.colorScheme.outlineVariant
         )
-        Text(
-            text = "${book.progressPercent.roundToInt()}%",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 3.dp)
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "${book.progressPercent.roundToInt()}%",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(
+                onClick = onAudio,
+                modifier = Modifier.testTag("book_audio_btn_${book.id}")
+            ) {
+                Icon(
+                    Icons.Rounded.Headphones,
+                    contentDescription = "Озвучить книгу",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            IconButton(
+                onClick = onTranslate,
+                modifier = Modifier.testTag("book_translate_btn_${book.id}")
+            ) {
+                Icon(
+                    Icons.Rounded.Translate,
+                    contentDescription = "Перевести книгу",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
     }
 }
 
@@ -853,6 +1061,8 @@ private fun BookListRow(
     coverFile: java.io.File?,
     hasLocalFile: Boolean,
     onOpen: () -> Unit,
+    onAudio: () -> Unit,
+    onTranslate: () -> Unit,
     onToggleFav: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -863,66 +1073,101 @@ private fun BookListRow(
             .fillMaxWidth()
             .clickable(onClick = onOpen)
     ) {
-        Row(
-            modifier = Modifier.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            BookCoverArt(
-                book = book,
-                coverFile = coverFile,
-                modifier = Modifier.width(56.dp)
-            )
-            Spacer(Modifier.width(14.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = book.title,
-                    fontFamily = LiterataFontFamily,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                BookCoverArt(
+                    book = book,
+                    coverFile = coverFile,
+                    modifier = Modifier.width(56.dp)
                 )
-                Text(
-                    text = book.author.ifBlank { book.bookFormat.label },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    LinearProgressIndicator(
-                        progress = { (book.progressPercent / 100.0).toFloat().coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp)),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.outlineVariant
+                Spacer(Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = book.title,
+                        fontFamily = LiterataFontFamily,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = if (hasLocalFile) "${book.progressPercent.roundToInt()}%" else "Нет файла",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (hasLocalFile) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
+                        text = book.author.ifBlank { book.bookFormat.label },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        LinearProgressIndicator(
+                            progress = { (book.progressPercent / 100.0).toFloat().coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.outlineVariant
+                        )
+                        Text(
+                            text = if (hasLocalFile) "${book.progressPercent.roundToInt()}%" else "Нет файла",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (hasLocalFile) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                IconButton(onClick = onToggleFav) {
+                    Icon(
+                        imageVector = if (book.favorite) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
+                        contentDescription = "Избранное",
+                        tint = if (book.favorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = onDelete) {
+                    Icon(
+                        Icons.Rounded.DeleteOutline,
+                        contentDescription = "Удалить",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
-            IconButton(onClick = onToggleFav) {
-                Icon(
-                    imageVector = if (book.favorite) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
-                    contentDescription = "Избранное",
-                    tint = if (book.favorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            IconButton(onClick = onDelete) {
-                Icon(
-                    Icons.Rounded.DeleteOutline,
-                    contentDescription = "Удалить",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TextButton(
+                    onClick = onAudio,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("book_audio_btn_${book.id}")
+                ) {
+                    Icon(
+                        Icons.Rounded.Headphones,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Озвучить", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                TextButton(
+                    onClick = onTranslate,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("book_translate_btn_${book.id}")
+                ) {
+                    Icon(
+                        Icons.Rounded.Translate,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Перевести", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }

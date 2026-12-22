@@ -69,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,6 +83,7 @@ import com.example.data.ParsedBook
 import com.example.data.ReaderFont
 import com.example.data.ReaderSettings
 import com.example.data.GEMINI_TTS_VOICES
+import com.example.data.NeuralTtsProvider
 import com.example.data.ReaderTheme
 import com.example.data.TtsEngineMode
 import com.example.data.TtsPausePreset
@@ -512,11 +514,14 @@ fun SelectionActionSheet(
                 }
             }
 
-            // Primary action row
+            // Primary action row: pure Dictionary vs separate Explain button
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { if (selectedFragment.isNotBlank()) onLookup(selectedFragment) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("selection_dictionary_button"),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -525,19 +530,24 @@ fun SelectionActionSheet(
                 }
                 OutlinedButton(
                     onClick = { if (selectedFragment.isNotBlank()) onExplain(selectedFragment) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("selection_explain_button"),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Icon(Icons.Rounded.Psychology, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("ИИ-разбор")
+                    Text("Объясни")
                 }
             }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = { showHighlightEditor = !showHighlightEditor },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -546,7 +556,9 @@ fun SelectionActionSheet(
                 }
                 OutlinedButton(
                     onClick = { onSpeakFromHere(); onDismiss() },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -969,6 +981,7 @@ fun TtsMiniPlayerBar(
     onSpeedChange: (Float) -> Unit,
     onPitchChange: (Float) -> Unit,
     onEngineModeChange: (TtsEngineMode) -> Unit,
+    onNeuralTtsProviderChange: (NeuralTtsProvider) -> Unit = {},
     onGeminiVoiceChange: (String) -> Unit,
     onGeminiStyleChange: (TtsVoiceStyle) -> Unit,
     onPausePresetChange: (TtsPausePreset) -> Unit,
@@ -1019,7 +1032,15 @@ fun TtsMiniPlayerBar(
                         .padding(horizontal = 6.dp)
                 ) {
                     val engineBadge = if (ttsState.engineMode == TtsEngineMode.NEURAL_GEMINI) {
-                        "Нейро • ${ttsState.geminiVoiceName}"
+                        val p = ttsState.neuralTtsProvider
+                        if (p == NeuralTtsProvider.GEMINI) {
+                            "Gemini • ${ttsState.geminiVoiceName}"
+                        } else {
+                            val shortModel = ttsState.neuralTtsModel
+                                .substringAfterLast('/')
+                                .ifBlank { p.shortName }
+                            "${p.shortName} • $shortModel"
+                        }
                     } else {
                         "Офлайн ru"
                     }
@@ -1092,25 +1113,46 @@ fun TtsMiniPlayerBar(
                     }
 
                     if (ttsState.engineMode == TtsEngineMode.NEURAL_GEMINI) {
-                        Text("Студийный голос Gemini", style = MaterialTheme.typography.labelMedium)
+                        Text("Платформа нейро-диктора", style = MaterialTheme.typography.labelMedium)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(GEMINI_TTS_VOICES) { voice ->
+                            items(NeuralTtsProvider.entries) { provider ->
                                 FilterChip(
-                                    selected = ttsState.geminiVoiceName == voice.id,
-                                    onClick = { onGeminiVoiceChange(voice.id) },
-                                    label = { Text("${voice.label} (${voice.hint})") }
+                                    selected = ttsState.neuralTtsProvider == provider,
+                                    onClick = { onNeuralTtsProviderChange(provider) },
+                                    label = { Text(provider.shortName) },
+                                    modifier = Modifier.heightIn(min = 48.dp)
                                 )
                             }
                         }
-                        Text("Манера чтения", style = MaterialTheme.typography.labelMedium)
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(TtsVoiceStyle.entries) { style ->
-                                FilterChip(
-                                    selected = ttsState.geminiVoiceStyle == style,
-                                    onClick = { onGeminiStyleChange(style) },
-                                    label = { Text(style.label) }
-                                )
+                        if (ttsState.neuralTtsProvider == NeuralTtsProvider.GEMINI) {
+                            Text("Студийный голос Gemini", style = MaterialTheme.typography.labelMedium)
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(GEMINI_TTS_VOICES) { voice ->
+                                    FilterChip(
+                                        selected = ttsState.geminiVoiceName == voice.id,
+                                        onClick = { onGeminiVoiceChange(voice.id) },
+                                        label = { Text("${voice.label} (${voice.hint})") }
+                                    )
+                                }
                             }
+                            Text("Манера чтения", style = MaterialTheme.typography.labelMedium)
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(TtsVoiceStyle.entries) { style ->
+                                    FilterChip(
+                                        selected = ttsState.geminiVoiceStyle == style,
+                                        onClick = { onGeminiStyleChange(style) },
+                                        label = { Text(style.label) }
+                                    )
+                                }
+                            }
+                        } else {
+                            val activeModelText = ttsState.neuralTtsModel.ifBlank { "не задана" }
+                            val voiceSuffix = ttsState.neuralTtsVoice.takeIf { it.isNotBlank() }?.let { " • голос: $it" }.orEmpty()
+                            Text(
+                                text = "Модель: $activeModelText$voiceSuffix\nКлюч, модель и голос настраиваются в Профиль → «Нейро-диктор».",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     } else {
                         if (ttsState.availableSystemVoices.isNotEmpty()) {

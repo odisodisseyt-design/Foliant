@@ -100,10 +100,77 @@ class GeminiSettingsStore(context: Context) {
         _config.value = readConfig()
     }
 
+    fun selectNeuralTtsProvider(provider: NeuralTtsProvider) {
+        prefs.edit().putString(KEY_TTS_PROVIDER, provider.name).apply()
+        _ttsSettings.value = readTtsSettings()
+    }
+
+    fun saveNeuralTtsApiKey(rawKey: String, provider: NeuralTtsProvider = _ttsSettings.value.neuralTtsProvider) {
+        prefs.edit().putString(ttsApiKeyPrefKey(provider), rawKey.trim()).apply()
+        _ttsSettings.value = readTtsSettings()
+    }
+
+    fun clearNeuralTtsApiKey(provider: NeuralTtsProvider = _ttsSettings.value.neuralTtsProvider) {
+        prefs.edit().remove(ttsApiKeyPrefKey(provider)).apply()
+        _ttsSettings.value = readTtsSettings()
+    }
+
+    fun saveNeuralTtsModel(model: String, provider: NeuralTtsProvider = _ttsSettings.value.neuralTtsProvider) {
+        val cleaned = model.trim().ifBlank { provider.defaultModel }
+        prefs.edit().putString(ttsModelPrefKey(provider), cleaned).apply()
+        if (provider == NeuralTtsProvider.GEMINI) {
+            prefs.edit().putString(KEY_TTS_GEMINI_MODEL, cleaned).apply()
+        }
+        _ttsSettings.value = readTtsSettings()
+    }
+
+    fun saveNeuralTtsVoice(voice: String, provider: NeuralTtsProvider = _ttsSettings.value.neuralTtsProvider) {
+        val cleaned = voice.trim()
+        prefs.edit().putString(ttsVoicePrefKey(provider), cleaned).apply()
+        if (provider == NeuralTtsProvider.GEMINI && cleaned.isNotBlank()) {
+            prefs.edit().putString(KEY_TTS_GEMINI_VOICE, cleaned).apply()
+        }
+        _ttsSettings.value = readTtsSettings()
+    }
+
+    fun saveNeuralTtsCustomBaseUrl(rawUrl: String) {
+        prefs.edit().putString(KEY_TTS_CUSTOM_BASE_URL, rawUrl.trim()).apply()
+        _ttsSettings.value = readTtsSettings()
+    }
+
+    fun getDedicatedTtsApiKey(provider: NeuralTtsProvider): String =
+        prefs.getString(ttsApiKeyPrefKey(provider), "").orEmpty().trim()
+
+    fun getEffectiveTtsApiKey(provider: NeuralTtsProvider): String {
+        val dedicated = getDedicatedTtsApiKey(provider)
+        if (dedicated.isNotBlank()) return dedicated
+        val matching = provider.matchingTextProvider ?: return ""
+        return readApiKey(matching)
+    }
+
+    fun isNeuralTtsProviderConfigured(provider: NeuralTtsProvider): Boolean {
+        val model = readTtsModel(provider)
+        if (model.isBlank()) return false
+        return if (provider == NeuralTtsProvider.CUSTOM) {
+            val url = prefs.getString(KEY_TTS_CUSTOM_BASE_URL, "").orEmpty().trim()
+            url.isNotBlank() && (getDedicatedTtsApiKey(provider).isNotBlank() || isLocalHttpEndpoint(url))
+        } else {
+            getEffectiveTtsApiKey(provider).isNotBlank()
+        }
+    }
+
+    fun getConfiguredNeuralTtsProviders(): Set<NeuralTtsProvider> =
+        NeuralTtsProvider.entries.filter { isNeuralTtsProviderConfigured(it) }.toSet()
+
+    fun getNeuralTtsConfigFor(provider: NeuralTtsProvider): TtsSettingsData =
+        readTtsSettings(providerOverride = provider)
+
     fun updateTtsSettings(transform: (TtsSettingsData) -> TtsSettingsData) {
         val next = transform(_ttsSettings.value)
+        val p = next.neuralTtsProvider
         prefs.edit()
             .putString(KEY_TTS_ENGINE, next.engineMode.name)
+            .putString(KEY_TTS_PROVIDER, p.name)
             .putString(KEY_TTS_GEMINI_VOICE, next.geminiVoiceName.ifBlank { "Kore" })
             .putString(KEY_TTS_GEMINI_STYLE, next.geminiVoiceStyle.name)
             .putString(KEY_TTS_GEMINI_MODEL, next.geminiTtsModel.ifBlank { DEFAULT_GEMINI_TTS_MODEL })
@@ -166,12 +233,40 @@ class GeminiSettingsStore(context: Context) {
     private fun fallbackModelPrefKey(provider: AiProvider): String =
         if (provider == AiProvider.GEMINI) KEY_FALLBACK_MODEL else "ai_fallback_model_${provider.name.lowercase()}"
 
-    private fun readTtsSettings(): TtsSettingsData {
+    private fun ttsApiKeyPrefKey(provider: NeuralTtsProvider): String =
+        "tts_api_key_${provider.name.lowercase()}"
+
+    private fun ttsModelPrefKey(provider: NeuralTtsProvider): String =
+        if (provider == NeuralTtsProvider.GEMINI) KEY_TTS_GEMINI_MODEL else "tts_model_${provider.name.lowercase()}"
+
+    private fun ttsVoicePrefKey(provider: NeuralTtsProvider): String =
+        if (provider == NeuralTtsProvider.GEMINI) KEY_TTS_GEMINI_VOICE else "tts_voice_${provider.name.lowercase()}"
+
+    private fun readTtsModel(provider: NeuralTtsProvider): String =
+        prefs.getString(ttsModelPrefKey(provider), provider.defaultModel)
+            .orEmpty().trim().ifBlank { provider.defaultModel }
+
+    private fun readTtsVoice(provider: NeuralTtsProvider): String {
+        val saved = prefs.getString(ttsVoicePrefKey(provider), null)
+        return saved?.trim() ?: provider.defaultVoice
+    }
+
+    private fun readTtsSettings(providerOverride: NeuralTtsProvider? = null): TtsSettingsData {
+        val provider = providerOverride ?: NeuralTtsProvider.fromRaw(
+            prefs.getString(KEY_TTS_PROVIDER, NeuralTtsProvider.GEMINI.name).orEmpty()
+        )
+        val geminiVoice = prefs.getString(KEY_TTS_GEMINI_VOICE, "Kore").orEmpty().ifBlank { "Kore" }
+        val geminiModel = prefs.getString(KEY_TTS_GEMINI_MODEL, DEFAULT_GEMINI_TTS_MODEL).orEmpty().ifBlank { DEFAULT_GEMINI_TTS_MODEL }
         return TtsSettingsData(
             engineMode = TtsEngineMode.fromRaw(prefs.getString(KEY_TTS_ENGINE, TtsEngineMode.SYSTEM_OFFLINE.name).orEmpty()),
-            geminiVoiceName = prefs.getString(KEY_TTS_GEMINI_VOICE, "Kore").orEmpty().ifBlank { "Kore" },
+            neuralTtsProvider = provider,
+            neuralTtsModel = readTtsModel(provider),
+            neuralTtsVoice = if (provider == NeuralTtsProvider.GEMINI) geminiVoice else readTtsVoice(provider),
+            neuralTtsCustomBaseUrl = prefs.getString(KEY_TTS_CUSTOM_BASE_URL, "").orEmpty().trim(),
+            neuralTtsApiKey = getDedicatedTtsApiKey(provider),
+            geminiVoiceName = geminiVoice,
             geminiVoiceStyle = TtsVoiceStyle.fromRaw(prefs.getString(KEY_TTS_GEMINI_STYLE, TtsVoiceStyle.CALM_NARRATOR.name).orEmpty()),
-            geminiTtsModel = prefs.getString(KEY_TTS_GEMINI_MODEL, DEFAULT_GEMINI_TTS_MODEL).orEmpty().ifBlank { DEFAULT_GEMINI_TTS_MODEL },
+            geminiTtsModel = geminiModel,
             pausePreset = TtsPausePreset.fromRaw(prefs.getString(KEY_TTS_PAUSE_PRESET, TtsPausePreset.NATURAL.name).orEmpty()),
             expressiveIntonation = prefs.getBoolean(KEY_TTS_EXPRESSIVE, true),
             systemVoiceName = prefs.getString(KEY_TTS_SYSTEM_VOICE, null)?.takeIf { it.isNotBlank() }
@@ -192,6 +287,8 @@ class GeminiSettingsStore(context: Context) {
         private const val KEY_FALLBACK_MODEL = "gemini_fallback_model"
 
         private const val KEY_TTS_ENGINE = "tts_engine_mode"
+        private const val KEY_TTS_PROVIDER = "tts_neural_provider"
+        private const val KEY_TTS_CUSTOM_BASE_URL = "tts_custom_base_url"
         private const val KEY_TTS_GEMINI_VOICE = "tts_gemini_voice"
         private const val KEY_TTS_GEMINI_STYLE = "tts_gemini_style"
         private const val KEY_TTS_GEMINI_MODEL = "tts_gemini_model"

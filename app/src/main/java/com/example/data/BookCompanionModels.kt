@@ -1,5 +1,11 @@
 package com.example.data
 
+enum class BookOpenAction {
+    READ,
+    TRANSLATE_ALL,
+    OPEN_AUDIO
+}
+
 enum class TextDisplayMode(val label: String) {
     ORIGINAL("Оригинал"),
     TRANSLATED("Перевод"),
@@ -170,15 +176,96 @@ data class TranslationJobProgress(
     val errorMessage: String? = null
 )
 
+enum class NeuralTtsProvider(
+    val displayName: String,
+    val shortName: String,
+    val defaultBaseUrl: String,
+    val defaultModel: String,
+    val defaultVoice: String,
+    val keyPlaceholder: String,
+    val keyHintUrl: String,
+    val isOpenAiCompatible: Boolean,
+    val matchingTextProvider: AiProvider?
+) {
+    GEMINI(
+        displayName = "Google Gemini",
+        shortName = "Gemini",
+        defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta/models",
+        defaultModel = DEFAULT_GEMINI_TTS_MODEL,
+        defaultVoice = "Kore",
+        keyPlaceholder = "AIza...",
+        keyHintUrl = "aistudio.google.com/apikey",
+        isOpenAiCompatible = false,
+        matchingTextProvider = AiProvider.GEMINI
+    ),
+    OPENROUTER(
+        displayName = "OpenRouter",
+        shortName = "OpenRouter",
+        defaultBaseUrl = "https://openrouter.ai/api/v1",
+        defaultModel = "fish-audio/s3-pro:free",
+        defaultVoice = "",
+        keyPlaceholder = "sk-or-v1-...",
+        keyHintUrl = "openrouter.ai/keys",
+        isOpenAiCompatible = true,
+        matchingTextProvider = AiProvider.OPENROUTER
+    ),
+    OPENAI(
+        displayName = "OpenAI",
+        shortName = "OpenAI",
+        defaultBaseUrl = "https://api.openai.com/v1",
+        defaultModel = "gpt-4o-mini-tts",
+        defaultVoice = "alloy",
+        keyPlaceholder = "sk-...",
+        keyHintUrl = "platform.openai.com/api-keys",
+        isOpenAiCompatible = true,
+        matchingTextProvider = AiProvider.OPENAI
+    ),
+    CUSTOM(
+        displayName = "Свой сервер (/audio/speech)",
+        shortName = "Другой",
+        defaultBaseUrl = "",
+        defaultModel = "",
+        defaultVoice = "",
+        keyPlaceholder = "API ключ (опционально для локального)",
+        keyHintUrl = "OpenAI-совместимый /v1/audio/speech (Kokoro, Fish Audio, SiliconFlow…)",
+        isOpenAiCompatible = true,
+        matchingTextProvider = null
+    );
+
+    companion object {
+        fun fromRaw(raw: String): NeuralTtsProvider =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: GEMINI
+    }
+}
+
+enum class AudioContainer(val extension: String) {
+    PCM_24K("pcm"),
+    MP3("mp3"),
+    WAV("wav"),
+    OGG("ogg")
+}
+
 data class TtsSettingsData(
     val engineMode: TtsEngineMode = TtsEngineMode.SYSTEM_OFFLINE,
+    val neuralTtsProvider: NeuralTtsProvider = NeuralTtsProvider.GEMINI,
+    val neuralTtsModel: String = DEFAULT_GEMINI_TTS_MODEL,
+    val neuralTtsVoice: String = "Kore",
+    val neuralTtsCustomBaseUrl: String = "",
+    val neuralTtsApiKey: String = "",
     val geminiVoiceName: String = "Kore",
     val geminiVoiceStyle: TtsVoiceStyle = TtsVoiceStyle.CALM_NARRATOR,
     val geminiTtsModel: String = DEFAULT_GEMINI_TTS_MODEL,
     val pausePreset: TtsPausePreset = TtsPausePreset.NATURAL,
     val expressiveIntonation: Boolean = true,
     val systemVoiceName: String? = null
-)
+) {
+    val effectiveTtsBaseUrl: String
+        get() = if (neuralTtsProvider == NeuralTtsProvider.CUSTOM) {
+            neuralTtsCustomBaseUrl.trim()
+        } else {
+            neuralTtsProvider.defaultBaseUrl
+        }
+}
 
 const val DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
 const val FALLBACK_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"

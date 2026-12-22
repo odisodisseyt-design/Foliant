@@ -11,6 +11,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,13 +34,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.FormatLineSpacing
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Translate
@@ -77,16 +81,22 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.findActivity
+import com.example.data.AiCompanionService
 import com.example.data.AnnotationRecord
 import com.example.data.BlockKind
 import com.example.data.BookChapter
+import com.example.data.BookOpenAction
 import com.example.data.BookRecord
+import com.example.data.ChapterTranslationStatus
+import com.example.data.GeminiSettingsStore
 import com.example.data.PageMode
 import com.example.data.ParsedBook
 import com.example.data.ReaderSettings
 import com.example.data.TextBlock
 import com.example.data.TextDisplayMode
 import com.example.data.TranslatedChapter
+import com.example.engine.BookStorage
+import com.example.engine.ChapterAudioManager
 import com.example.ui.state.UiState
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.highlightPigment
@@ -102,7 +112,12 @@ fun ReaderScreen(
     settings: ReaderSettings,
     bookAnnotations: List<AnnotationRecord>,
     onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    openAction: BookOpenAction = BookOpenAction.READ,
+    geminiSettingsStore: GeminiSettingsStore? = null,
+    companionService: AiCompanionService? = null,
+    chapterAudioManager: ChapterAudioManager? = null,
+    bookStorage: BookStorage? = null
 ) {
     val context = LocalContext.current
     val activity: Activity? = remember(context) { context.findActivity() }
@@ -126,12 +141,39 @@ fun ReaderScreen(
     val handbookError by readerViewModel.handbookError.collectAsState()
 
     var hudVisible by remember { mutableStateOf(false) }
-    var showTypographySheet by remember { mutableStateOf(false) }
+    var showThemeSheet by remember { mutableStateOf(false) }
+    var showFontSheet by remember { mutableStateOf(false) }
+    var showSpacingSheet by remember { mutableStateOf(false) }
+    var showChapterAudioSheet by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
     var showAiSheet by remember { mutableStateOf(false) }
     var showTranslationSheet by remember { mutableStateOf(false) }
     var showHandbookSheet by remember { mutableStateOf(false) }
     var selectedBlock by remember { mutableStateOf<Pair<Int, TextBlock>?>(null) }
+    var openActionConsumed by remember(book.id, openAction) { mutableStateOf(false) }
+
+    LaunchedEffect(bookState, openAction) {
+        if (openActionConsumed || openAction == BookOpenAction.READ) return@LaunchedEffect
+        val parsed = (bookState as? UiState.Success)?.data ?: return@LaunchedEffect
+        openActionConsumed = true
+        when (openAction) {
+            BookOpenAction.TRANSLATE_ALL -> {
+                showTranslationSheet = true
+                if (!parsed.isPdf && !translationProgress.running) {
+                    val hasRemaining = parsed.chapters.any { ch ->
+                        companionData.translations[ch.index]?.status != ChapterTranslationStatus.DONE
+                    }
+                    if (hasRemaining) {
+                        readerViewModel.translateEntireBook()
+                    }
+                }
+            }
+            BookOpenAction.OPEN_AUDIO -> {
+                showChapterAudioSheet = true
+            }
+            BookOpenAction.READ -> Unit
+        }
+    }
 
     BackHandler {
         readerViewModel.saveProgressImmediately()
@@ -335,6 +377,7 @@ fun ReaderScreen(
                                 onUpdateSettings { it.copy(ttsPitch = p.toDouble()) }
                             },
                             onEngineModeChange = { mode -> readerViewModel.ttsController.setEngineMode(mode) },
+                            onNeuralTtsProviderChange = { provider -> readerViewModel.ttsController.setNeuralTtsProvider(provider) },
                             onGeminiVoiceChange = { voice -> readerViewModel.ttsController.setGeminiVoice(voice) },
                             onGeminiStyleChange = { style -> readerViewModel.ttsController.setGeminiStyle(style) },
                             onPausePresetChange = { preset -> readerViewModel.ttsController.setPausePreset(preset) },
@@ -452,8 +495,10 @@ fun ReaderScreen(
                                 onValueChange = { frac -> readerViewModel.jumpByProgressFraction(frac) }
                             )
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceAround
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 HudToolButton(
                                     icon = Icons.AutoMirrored.Rounded.FormatListBulleted,
@@ -462,10 +507,43 @@ fun ReaderScreen(
                                     onClick = { hudVisible = false; showTocSheet = true }
                                 )
                                 HudToolButton(
+                                    icon = Icons.Rounded.RecordVoiceOver,
+                                    label = "Озвучка",
+                                    tag = "reader_tts_button",
+                                    onClick = {
+                                        hudVisible = false
+                                        if (geminiSettingsStore != null && companionService != null &&
+                                            chapterAudioManager != null && bookStorage != null
+                                        ) {
+                                            showChapterAudioSheet = true
+                                        } else {
+                                            readerViewModel.startTtsFrom(currentParagraphIndex, settings)
+                                        }
+                                    }
+                                )
+                                HudToolButton(
                                     icon = Icons.Rounded.Translate,
                                     label = "Перевод",
                                     tag = "reader_translate_button",
                                     onClick = { hudVisible = false; showTranslationSheet = true }
+                                )
+                                HudToolButton(
+                                    icon = Icons.Rounded.Palette,
+                                    label = "Тема",
+                                    tag = "reader_theme_button",
+                                    onClick = { hudVisible = false; showThemeSheet = true }
+                                )
+                                HudToolButton(
+                                    icon = Icons.Rounded.TextFields,
+                                    label = "Шрифт",
+                                    tag = "reader_font_button",
+                                    onClick = { hudVisible = false; showFontSheet = true }
+                                )
+                                HudToolButton(
+                                    icon = Icons.Rounded.FormatLineSpacing,
+                                    label = "Отступы",
+                                    tag = "reader_spacing_button",
+                                    onClick = { hudVisible = false; showSpacingSheet = true }
                                 )
                                 HudToolButton(
                                     icon = Icons.Rounded.Groups,
@@ -473,34 +551,56 @@ fun ReaderScreen(
                                     tag = "reader_handbook_button",
                                     onClick = { hudVisible = false; showHandbookSheet = true }
                                 )
-                                HudToolButton(
-                                    icon = Icons.Rounded.RecordVoiceOver,
-                                    label = "Озвучка",
-                                    tag = "reader_tts_button",
-                                    onClick = {
-                                        hudVisible = false
-                                        readerViewModel.startTtsFrom(currentParagraphIndex, settings)
-                                    }
-                                )
-                                HudToolButton(
-                                    icon = Icons.Rounded.TextFields,
-                                    label = "Aa",
-                                    tag = "reader_typography_button",
-                                    onClick = { hudVisible = false; showTypographySheet = true }
-                                )
                             }
                         }
                     }
                 }
 
-                // Bottom Sheets
-                if (showTypographySheet) {
-                    TypographySettingsSheet(
+                // Separate focused Bottom Sheets
+                if (showThemeSheet) {
+                    ThemeSettingsSheet(
                         settings = settings,
                         brightnessOverride = brightnessOverride,
                         onBrightnessChange = { readerViewModel.setBrightnessOverride(it) },
                         onUpdate = onUpdateSettings,
-                        onDismiss = { showTypographySheet = false }
+                        onDismiss = { showThemeSheet = false }
+                    )
+                }
+
+                if (showFontSheet) {
+                    FontSettingsSheet(
+                        settings = settings,
+                        onUpdate = onUpdateSettings,
+                        onDismiss = { showFontSheet = false }
+                    )
+                }
+
+                if (showSpacingSheet) {
+                    SpacingSettingsSheet(
+                        settings = settings,
+                        onUpdate = onUpdateSettings,
+                        onDismiss = { showSpacingSheet = false }
+                    )
+                }
+
+                if (showChapterAudioSheet &&
+                    geminiSettingsStore != null &&
+                    companionService != null &&
+                    chapterAudioManager != null &&
+                    bookStorage != null
+                ) {
+                    ChapterAudioSheet(
+                        book = book,
+                        initialChapterIndex = currentChapterIndex,
+                        geminiSettingsStore = geminiSettingsStore,
+                        companionService = companionService,
+                        chapterAudioManager = chapterAudioManager,
+                        ttsController = readerViewModel.ttsController,
+                        bookStorage = bookStorage,
+                        parsedBookPreloaded = parsed,
+                        companionData = companionData,
+                        onShowMessage = { msg -> readerViewModel.showToastMessage(msg) },
+                        onDismiss = { showChapterAudioSheet = false }
                     )
                 }
 

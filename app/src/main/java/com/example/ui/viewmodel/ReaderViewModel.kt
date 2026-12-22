@@ -679,6 +679,7 @@ class ReaderViewModel(
     fun lookupSelection(selectedText: String, contextSentence: String, targetLanguage: String) {
         lookupJob?.cancel()
         lookupJob = viewModelScope.launch {
+            _explainState.value = AiStreamState.Idle
             _lookupState.value = DictionaryLookupState.Loading
             try {
                 val card = aiRepository.lookupWordOrPhrase(
@@ -705,10 +706,11 @@ class ReaderViewModel(
     fun explainSelection(selectedText: String, contextSentence: String) {
         lookupJob?.cancel()
         lookupJob = viewModelScope.launch {
+            _lookupState.value = DictionaryLookupState.Idle
             _explainState.value = AiStreamState.Loading
             val prompt = """
                 Книга: «${book.title}» (автор: ${book.author}).
-                Объясни глубоко, но лаконично и понятно, что означает этот фрагмент, термин, имя или отсылка (без спойлеров к следующим главам).
+                Объясни просто, ясно и по существу, что означает это слово, выражение или отрывок именно в этом контексте книги (без спойлеров к следующим главам).
                 Фрагмент: "$selectedText"
                 Контекст: "$contextSentence"
             """.trimIndent()
@@ -823,6 +825,8 @@ class ReaderViewModel(
         _aiMessages.value = emptyList()
         _aiStreamState.value = AiStreamState.Idle
     }
+
+    fun showToastMessage(message: String) { _toastMessage.value = message }
 
     fun clearToast() { _toastMessage.value = null }
 

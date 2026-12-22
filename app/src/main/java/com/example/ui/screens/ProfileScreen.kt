@@ -71,6 +71,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.AiAssistantRepository
+import com.example.data.AiCompanionService
 import com.example.data.AiProvider
 import com.example.data.BookCompanionStore
 import com.example.data.GeminiSettingsStore
@@ -97,6 +98,7 @@ fun ProfileScreen(
     modifier: Modifier = Modifier,
     companionStore: BookCompanionStore? = null,
     aiRepository: AiAssistantRepository? = null,
+    companionService: AiCompanionService? = null,
     cloudAccount: CloudAccountState = CloudAccountState(),
     onGoogleSignIn: () -> Unit = {},
     onGoogleSignOut: () -> Unit = {},
@@ -398,7 +400,7 @@ fun ProfileScreen(
                     Text(
                         text = when {
                             activeProvider != AiProvider.GEMINI ->
-                                "Ключи хранятся только на устройстве. Выбранный провайдер работает для чата, словаря, перевода и справочника. Для нейро-озвучки TTS нужен ключ во вкладке Gemini."
+                                "Ключи хранятся только на устройстве. Выбранный провайдер работает для чата, словаря, перевода и справочника. Озвучка книг настраивается отдельно ниже."
                             cloudAccount.firebaseAvailable && !geminiConfig.isConfigured ->
                                 "Встроенный Gemini работает без ключа. Вы можете выбрать любой другой сервис (OpenRouter, OpenAI, NVIDIA, DeepSeek, Groq или свой сервер) для чата и перевода."
                             else ->
@@ -788,13 +790,20 @@ fun ProfileScreen(
                     if (activeProvider != AiProvider.GEMINI && AiProvider.GEMINI in geminiConfig.configuredProviders) {
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Ключ Gemini сохранён отдельно — нейросетевая русская озвучка (TTS) продолжает работать.",
+                            text = "Ключ Gemini сохранён отдельно — его можно также использовать в блоке «Нейро-диктор» ниже.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.secondary
                         )
                     }
                 }
             }
+
+            // Dedicated Neural TTS provider card (Gemini, OpenRouter fish-audio/s3-pro:free, OpenAI, custom /audio/speech)
+            NeuralTtsSettingsCard(
+                geminiSettingsStore = geminiSettingsStore,
+                companionService = companionService,
+                onShowMessage = { msg -> viewModel.showToast(msg) }
+            )
 
             // Theme selector
             Surface(

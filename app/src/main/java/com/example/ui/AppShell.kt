@@ -5,11 +5,16 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
@@ -23,6 +28,8 @@ import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -32,6 +39,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -43,10 +51,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -59,6 +69,7 @@ import com.example.core.signOutGoogle
 import com.example.data.AiAssistantRepository
 import com.example.data.AiCompanionService
 import com.example.data.BookCompanionStore
+import com.example.data.BookOpenAction
 import com.example.data.BookRecord
 import com.example.data.CloudFoliantRepository
 import com.example.data.FoliantDataSource
@@ -66,6 +77,7 @@ import com.example.data.GeminiSettingsStore
 import com.example.data.LOCAL_USER_ID
 import com.example.data.LocalFoliantRepository
 import com.example.engine.BookStorage
+import com.example.engine.ChapterAudioManager
 import com.example.engine.TtsController
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.ProfileScreen
@@ -173,9 +185,20 @@ fun FoliantAppRoot() {
             companionStore = companionStore
         )
     }
+    val chapterAudioManager = remember(appContext, geminiSettingsStore, companionService, companionStore) {
+        ChapterAudioManager(
+            context = appContext,
+            settingsStore = geminiSettingsStore,
+            companionService = companionService,
+            companionStore = companionStore
+        )
+    }
 
-    DisposableEffect(ttsController) {
-        onDispose { ttsController.release() }
+    DisposableEffect(ttsController, chapterAudioManager) {
+        onDispose {
+            chapterAudioManager.release()
+            ttsController.release()
+        }
     }
 
     val activeUid = currentUser?.uid?.takeIf { it.isNotBlank() && cloudRepository != null } ?: LOCAL_USER_ID
@@ -277,6 +300,7 @@ fun FoliantAppRoot() {
 
         var activeTab by remember { mutableStateOf(HomeTab.LIBRARY) }
         var openedBook by remember { mutableStateOf<BookRecord?>(null) }
+        var openAction by remember { mutableStateOf(BookOpenAction.READ) }
         val snackbarHostState = remember { SnackbarHostState() }
 
         LaunchedEffect(toastMessage) {
@@ -324,7 +348,15 @@ fun FoliantAppRoot() {
                         settings = settings,
                         bookAnnotations = bookAnnotations,
                         onUpdateSettings = { transform -> mainViewModel.updateSettings(transform) },
-                        onBack = { openedBook = null }
+                        onBack = {
+                            openedBook = null
+                            openAction = BookOpenAction.READ
+                        },
+                        openAction = openAction,
+                        geminiSettingsStore = geminiSettingsStore,
+                        companionService = companionService,
+                        chapterAudioManager = chapterAudioManager,
+                        bookStorage = bookStorage
                     )
                 } else {
                     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -366,11 +398,21 @@ fun FoliantAppRoot() {
                                             geminiSettingsStore = geminiSettingsStore,
                                             companionStore = companionStore,
                                             aiRepository = aiRepository,
+                                            companionService = companionService,
+                                            chapterAudioManager = chapterAudioManager,
+                                            ttsController = ttsController,
                                             cloudAccount = accountState,
                                             onSignIn = onGoogleSignIn,
                                             onSignOut = onGoogleSignOut,
                                             onSyncNow = performSync,
-                                            onOpenBook = { openedBook = it }
+                                            onOpenBook = {
+                                                openAction = BookOpenAction.READ
+                                                openedBook = it
+                                            },
+                                            onOpenBookWithAction = { book, action ->
+                                                openAction = action
+                                                openedBook = book
+                                            }
                                         )
                                     }
                                 }
@@ -414,11 +456,21 @@ fun FoliantAppRoot() {
                                         geminiSettingsStore = geminiSettingsStore,
                                         companionStore = companionStore,
                                         aiRepository = aiRepository,
+                                        companionService = companionService,
+                                        chapterAudioManager = chapterAudioManager,
+                                        ttsController = ttsController,
                                         cloudAccount = accountState,
                                         onSignIn = onGoogleSignIn,
                                         onSignOut = onGoogleSignOut,
                                         onSyncNow = performSync,
-                                        onOpenBook = { openedBook = it }
+                                        onOpenBook = {
+                                            openAction = BookOpenAction.READ
+                                            openedBook = it
+                                        },
+                                        onOpenBookWithAction = { book, action ->
+                                            openAction = action
+                                            openedBook = book
+                                        }
                                     )
                                 }
                             }
@@ -437,16 +489,25 @@ private fun HomeTabContent(
     geminiSettingsStore: GeminiSettingsStore,
     companionStore: BookCompanionStore,
     aiRepository: AiAssistantRepository,
+    companionService: AiCompanionService,
+    chapterAudioManager: ChapterAudioManager,
+    ttsController: TtsController,
     cloudAccount: CloudAccountState,
     onSignIn: () -> Unit,
     onSignOut: () -> Unit,
     onSyncNow: () -> Unit,
-    onOpenBook: (BookRecord) -> Unit
+    onOpenBook: (BookRecord) -> Unit,
+    onOpenBookWithAction: (BookRecord, BookOpenAction) -> Unit
 ) {
     when (activeTab) {
         HomeTab.LIBRARY -> LibraryScreen(
             viewModel = mainViewModel,
-            onOpenBook = onOpenBook
+            onOpenBook = onOpenBook,
+            geminiSettingsStore = geminiSettingsStore,
+            companionService = companionService,
+            chapterAudioManager = chapterAudioManager,
+            ttsController = ttsController,
+            onOpenBookWithAction = onOpenBookWithAction
         )
         HomeTab.VOCABULARY -> VocabularyScreen(viewModel = mainViewModel)
         HomeTab.QUOTES -> QuotesScreen(
@@ -465,6 +526,7 @@ private fun HomeTabContent(
             geminiSettingsStore = geminiSettingsStore,
             companionStore = companionStore,
             aiRepository = aiRepository,
+            companionService = companionService,
             cloudAccount = cloudAccount,
             onGoogleSignIn = onSignIn,
             onGoogleSignOut = onSignOut,
