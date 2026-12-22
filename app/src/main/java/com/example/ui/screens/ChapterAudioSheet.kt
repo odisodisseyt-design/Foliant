@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -64,14 +69,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.example.data.AiCompanionService
 import com.example.data.BookCompanionData
+import com.example.data.BookNarratorProfile
 import com.example.data.BookRecord
 import com.example.data.GeminiSettingsStore
 import com.example.data.NarrationCastMode
 import com.example.data.NeuralTtsProvider
 import com.example.data.ParsedBook
+import com.example.data.QWEN_MODEL_BASE_1_7B
 import com.example.data.TtsEngineMode
+import com.example.data.VoiceProfileInfo
+import com.example.engine.AudiobookPlaybackService
 import com.example.engine.BookAudioProgress
 import com.example.engine.BookParsers
 import com.example.engine.BookStorage
@@ -110,8 +120,12 @@ fun ChapterAudioSheet(
     val ttsState by ttsController.state.collectAsState()
     val progressMap by chapterAudioManager.progressMap.collectAsState()
     val castMap by chapterAudioManager.castMap.collectAsState()
+    val narratorProfileMap by chapterAudioManager.narratorProfileMap.collectAsState()
+    val chapterSegmentsMap by chapterAudioManager.chapterSegmentsMap.collectAsState()
+    val regeneratingSegmentKey by chapterAudioManager.regeneratingSegmentKey.collectAsState()
+    val playingSegmentKey by chapterAudioManager.playingSegmentKey.collectAsState()
     val previewingRoleId by chapterAudioManager.previewingRoleId.collectAsState()
-    val playingSavedKey by chapterAudioManager.playingSavedKey.collectAsState()
+    val playbackState by AudiobookPlaybackService.playbackState.collectAsState()
 
     var parsedBook by remember(book.id, parsedBookPreloaded) { mutableStateOf(parsedBookPreloaded) }
     var parseError by remember(book.id) { mutableStateOf<String?>(null) }
@@ -119,6 +133,26 @@ fun ChapterAudioSheet(
     var chapterDropdownOpen by remember { mutableStateOf(false) }
     var showOperatorSettings by remember { mutableStateOf(false) }
     var castMode by remember(book.id) { mutableStateOf(NarrationCastMode.SINGLE_VOICE) }
+    var designerInitialProfile by remember { mutableStateOf<VoiceProfileInfo?>(null) }
+    var showVoiceDesigner by remember { mutableStateOf(false) }
+    var expandedSegmentsChapter by remember(book.id) { mutableStateOf<Int?>(null) }
+    var narratorRefreshKey by remember { mutableIntStateOf(0) }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Playback works regardless; permission only controls notification visibility on Android 13+. */ }
+
+    fun ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     LaunchedEffect(book.id, parsedBookPreloaded) {
         if (parsedBookPreloaded != null) {
@@ -311,6 +345,23 @@ fun ChapterAudioSheet(
                 )
             }
 
+            if (activeProvider == NeuralTtsProvider.CUSTOM && !showOperatorSettings) {
+                PcServerControlCard(
+                    qwenClient = chapterAudioManager.qwenServerClient,
+                    customBaseUrl = ttsSettings.neuralTtsCustomBaseUrl,
+                    preferredModelId = narratorProfileMap[book.id]?.preferredBaseModel?.ifBlank { QWEN_MODEL_BASE_1_7B }
+                        ?: QWEN_MODEL_BASE_1_7B,
+                    onShowMessage = onShowMessage
+                )
+            }
+
+            AnimatedVisibility(visible = playbackState.active) {
+                AudiobookMiniPlayerBar(
+                    playbackState = playbackState,
+                    defaultExpanded = true
+                )
+            }
+
             HorizontalDivider()
 
             val parsed = parsedBook
@@ -402,6 +453,33 @@ fun ChapterAudioSheet(
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
                                     .testTag("cast_mode_chip_${mode.name.lowercase()}")
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = castMode == NarrationCastMode.SINGLE_VOICE) {
+                        androidx.compose.runtime.key(narratorRefreshKey) {
+                            BookNarratorSection(
+                                provider = activeProvider,
+                                narratorProfile = narratorProfileMap[book.id],
+                                globalDefaultVoice = if (activeProvider == NeuralTtsProvider.GEMINI) {
+                                    ttsSettings.geminiVoiceName
+                                } else {
+                                    ttsSettings.neuralTtsVoice
+                                },
+                                qwenClient = chapterAudioManager.qwenServerClient,
+                                customBaseUrl = ttsSettings.neuralTtsCustomBaseUrl,
+                                onSaveProfile = { profile ->
+                                    chapterAudioManager.saveNarratorProfile(book.id, profile)
+                                },
+                                onOpenDesigner = { profile ->
+                                    designerInitialProfile = profile
+                                    showVoiceDesigner = true
+                                },
+                                onPlaySample = { audio ->
+                                    chapterAudioManager.playSampleBytes(audio.pcmBytes, audio.sampleRate, audio.container)
+                                },
+                                onShowMessage = onShowMessage
                             )
                         }
                     }
@@ -499,6 +577,7 @@ fun ChapterAudioSheet(
 
                         OutlinedButton(
                             onClick = {
+                                ensureNotificationPermission()
                                 chapterAudioManager.playChapterNow(
                                     book = book,
                                     parsedBook = parsed,
@@ -601,7 +680,11 @@ fun ChapterAudioSheet(
                         chapters.forEachIndexed { idx, ch ->
                             val st = chapterStates?.getOrNull(idx)
                             val status = st?.status ?: ChapterAudioStatus.NONE
-                            val isPlayingThis = playingSavedKey == "${book.id}_$idx"
+                            val isPlayingThis = playbackState.active &&
+                                playbackState.bookId == book.id &&
+                                playbackState.chapterIndex == idx &&
+                                playbackState.isPlaying
+                            val segmentsExpanded = expandedSegmentsChapter == idx
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = when (status) {
@@ -666,6 +749,7 @@ fun ChapterAudioSheet(
                                             ChapterAudioStatus.READY -> {
                                                 OutlinedButton(
                                                     onClick = {
+                                                        ensureNotificationPermission()
                                                         chapterAudioManager.playChapterNow(
                                                             book = book,
                                                             parsedBook = parsed,
@@ -686,7 +770,7 @@ fun ChapterAudioSheet(
                                                         modifier = Modifier.size(16.dp)
                                                     )
                                                     Spacer(Modifier.width(4.dp))
-                                                    Text(if (isPlayingThis) "Стоп" else "Слушать")
+                                                    Text(if (isPlayingThis) "Пауза" else "Слушать")
                                                 }
                                             }
                                             ChapterAudioStatus.GENERATING -> {
@@ -724,46 +808,100 @@ fun ChapterAudioSheet(
                                         }
                                     }
 
-                                    // Export / Delete row for saved persistent chapter files
+                                    // Paragraphs / Export / Delete row for saved persistent chapter files
                                     if (status == ChapterAudioStatus.READY && (st?.fileSizeBytes ?: 0L) > 0L) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.End,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             TextButton(
                                                 onClick = {
-                                                    val ok = chapterAudioManager.audiobookStore.shareChapterAudio(
-                                                        context = context,
-                                                        bookId = book.id,
-                                                        chapterIndex = idx,
-                                                        bookTitle = book.title,
-                                                        chapterTitle = ch.title.ifBlank { "Глава ${idx + 1}" }
-                                                    )
-                                                    if (!ok) onShowMessage("Файл главы не найден для экспорта.")
+                                                    if (segmentsExpanded) {
+                                                        expandedSegmentsChapter = null
+                                                    } else {
+                                                        expandedSegmentsChapter = idx
+                                                        chapterAudioManager.loadChapterSegments(book.id, idx)
+                                                    }
                                                 },
                                                 modifier = Modifier
                                                     .heightIn(min = 48.dp)
-                                                    .testTag("share_chapter_audio_$idx")
-                                            ) {
-                                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(Modifier.width(4.dp))
-                                                Text("Экспорт")
-                                            }
-                                            IconButton(
-                                                onClick = {
-                                                    chapterAudioManager.deleteChapterAudio(book.id, idx)
-                                                    onShowMessage("Аудио главы ${idx + 1} удалено.")
-                                                },
-                                                modifier = Modifier.testTag("delete_chapter_audio_$idx")
+                                                    .testTag("toggle_segments_chapter_$idx")
                                             ) {
                                                 Icon(
-                                                    Icons.Rounded.DeleteOutline,
-                                                    contentDescription = "Удалить аудио главы",
-                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier.size(18.dp)
+                                                    if (segmentsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp)
                                                 )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Абзацы")
                                             }
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                TextButton(
+                                                    onClick = {
+                                                        val ok = chapterAudioManager.audiobookStore.shareChapterAudio(
+                                                            context = context,
+                                                            bookId = book.id,
+                                                            chapterIndex = idx,
+                                                            bookTitle = book.title,
+                                                            chapterTitle = ch.title.ifBlank { "Глава ${idx + 1}" }
+                                                        )
+                                                        if (!ok) onShowMessage("Файл главы не найден для экспорта.")
+                                                    },
+                                                    modifier = Modifier
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("share_chapter_audio_$idx")
+                                                ) {
+                                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text("Экспорт")
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        chapterAudioManager.deleteChapterAudio(book.id, idx)
+                                                        if (expandedSegmentsChapter == idx) expandedSegmentsChapter = null
+                                                        onShowMessage("Аудио главы ${idx + 1} удалено.")
+                                                    },
+                                                    modifier = Modifier.testTag("delete_chapter_audio_$idx")
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.DeleteOutline,
+                                                        contentDescription = "Удалить аудио главы",
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        AnimatedVisibility(visible = segmentsExpanded) {
+                                            ChapterSegmentsEditor(
+                                                bookId = book.id,
+                                                chapterIndex = idx,
+                                                segments = chapterSegmentsMap["${book.id}_$idx"].orEmpty(),
+                                                regeneratingSegmentKey = regeneratingSegmentKey,
+                                                playingSegmentKey = playingSegmentKey,
+                                                onPlaySegment = { segIdx ->
+                                                    chapterAudioManager.playSegmentAudio(book.id, idx, segIdx) { err ->
+                                                        onShowMessage(err)
+                                                    }
+                                                },
+                                                onRegenerateSegment = { segIdx, pronText ->
+                                                    chapterAudioManager.regenerateSegment(
+                                                        book = book,
+                                                        chapterIndex = idx,
+                                                        segmentIndex = segIdx,
+                                                        customPronunciationText = pronText
+                                                    ) { res ->
+                                                        res.onSuccess {
+                                                            onShowMessage("Абзац ${segIdx + 1} переозвучен, глава пересобрана.")
+                                                        }.onFailure { err ->
+                                                            onShowMessage(err.localizedMessage ?: "Не удалось переозвучить абзац.")
+                                                        }
+                                                    }
+                                                },
+                                                modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
+                                            )
                                         }
                                     }
                                 }
@@ -773,6 +911,36 @@ fun ChapterAudioSheet(
                 }
             }
         }
+    }
+
+    if (showVoiceDesigner) {
+        VoiceProfileDesignerSheet(
+            qwenClient = chapterAudioManager.qwenServerClient,
+            initialProfile = designerInitialProfile,
+            onPlaySample = { audio ->
+                chapterAudioManager.playSampleBytes(audio.pcmBytes, audio.sampleRate, audio.container)
+            },
+            onSavedAndAssign = { created ->
+                val currentPref = narratorProfileMap[book.id]?.preferredBaseModel?.ifBlank { QWEN_MODEL_BASE_1_7B }
+                    ?: QWEN_MODEL_BASE_1_7B
+                chapterAudioManager.saveNarratorProfile(
+                    book.id,
+                    BookNarratorProfile(
+                        voiceId = created.voiceId,
+                        displayName = created.displayName,
+                        styleInstruction = created.instruct,
+                        preferredBaseModel = currentPref
+                    )
+                )
+                narratorRefreshKey++
+                onShowMessage("Голос «${created.displayName}» назначен книге.")
+            },
+            onShowMessage = onShowMessage,
+            onDismiss = {
+                showVoiceDesigner = false
+                designerInitialProfile = null
+            }
+        )
     }
 }
 

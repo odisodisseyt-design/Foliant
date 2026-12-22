@@ -52,7 +52,8 @@ import androidx.compose.ui.unit.dp
 import com.example.data.AiCompanionService
 import com.example.data.GeminiSettingsStore
 import com.example.data.NeuralTtsProvider
-import com.example.data.isLocalHttpEndpoint
+import com.example.data.QwenTtsServerClient
+import com.example.data.isPrivateOrTailscaleEndpoint
 import com.example.data.normalizeOpenAiBaseUrl
 import kotlinx.coroutines.launch
 
@@ -204,14 +205,14 @@ fun NeuralTtsSettingsCard(
                         baseUrlError = null
                         testMessage = null
                     },
-                    label = { Text("Base URL (OpenAI /audio/speech)") },
-                    placeholder = { Text("https://api.siliconflow.com/v1") },
+                    label = { Text("Base URL (Tailscale / LAN / OpenAI)") },
+                    placeholder = { Text("https://имя-пк.tailnet.ts.net/v1") },
                     supportingText = {
                         val err = baseUrlError
                         if (err != null) {
                             Text(err, color = MaterialTheme.colorScheme.error)
                         } else {
-                            Text("HTTPS для внешних сайтов или HTTP для локальной сети")
+                            Text("HTTPS для внешних сайтов и Tailscale Serve; HTTP — для LAN и Tailscale 100.x")
                         }
                     },
                     isError = baseUrlError != null,
@@ -227,6 +228,36 @@ fun NeuralTtsSettingsCard(
                         .fillMaxWidth()
                         .testTag("tts_custom_base_url_input")
                 )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            baseUrlDraft = "https://pc.tailnet.ts.net/v1"
+                            if (modelDraft.isBlank()) modelDraft = "base_1.7b"
+                        },
+                        label = { Text("Tailscale HTTPS (.ts.net)") },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("tts_preset_tailscale_https")
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            baseUrlDraft = "http://100.64.0.1:8880/v1"
+                            if (modelDraft.isBlank()) modelDraft = "base_1.7b"
+                        },
+                        label = { Text("Tailscale IP (100.x:8880)") },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("tts_preset_tailscale_ip")
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
             }
 
@@ -357,8 +388,8 @@ fun NeuralTtsSettingsCard(
                                 onShowMessage("Укажите название модели озвучки.")
                                 return@Button
                             }
-                            if (trimmedKey.isBlank() && !isLocalHttpEndpoint(normalizedUrl)) {
-                                onShowMessage("Укажите API ключ для своего сервера озвучки.")
+                            if (trimmedKey.isBlank() && !isPrivateOrTailscaleEndpoint(normalizedUrl)) {
+                                onShowMessage("Укажите API ключ для внешнего сервера озвучки.")
                                 return@Button
                             }
                             baseUrlError = null
@@ -497,6 +528,23 @@ fun NeuralTtsSettingsCard(
                         }
                     )
                 }
+            }
+
+            if (activeProvider == NeuralTtsProvider.CUSTOM) {
+                val qwenClient = remember(geminiSettingsStore) { QwenTtsServerClient(geminiSettingsStore) }
+                Spacer(Modifier.height(12.dp))
+                PcServerControlCard(
+                    qwenClient = qwenClient,
+                    customBaseUrl = baseUrlDraft.trim().ifBlank { ttsSettings.neuralTtsCustomBaseUrl },
+                    explicitApiKey = apiKeyDraft.trim(),
+                    preferredModelId = modelDraft.trim().ifBlank { "base_1.7b" },
+                    onModelSelected = { chosen ->
+                        if (chosen.startsWith("base_")) {
+                            modelDraft = chosen
+                        }
+                    },
+                    onShowMessage = onShowMessage
+                )
             }
         }
     }

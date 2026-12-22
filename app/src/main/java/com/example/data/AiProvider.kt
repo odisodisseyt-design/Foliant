@@ -94,12 +94,13 @@ enum class AiProvider(
 
 /**
  * Validates and normalizes an OpenAI-compatible Base URL.
- * Requires HTTPS for remote hosts; allows HTTP only for local/LAN endpoints (e.g. Ollama/LM Studio).
+ * Requires HTTPS for public hosts; allows HTTP for local/LAN and Tailscale private endpoints.
  */
 fun normalizeOpenAiBaseUrl(rawUrl: String): Result<String> {
     val trimmed = rawUrl.trim()
         .removeSuffix("/")
         .removeSuffix("/chat/completions")
+        .removeSuffix("/audio/speech")
         .removeSuffix("/")
     if (trimmed.isEmpty()) {
         return Result.failure(IllegalArgumentException("Укажите адрес API (Base URL) в Профиле."))
@@ -111,27 +112,55 @@ fun normalizeOpenAiBaseUrl(rawUrl: String): Result<String> {
     if (host.isBlank()) {
         return Result.failure(IllegalArgumentException("Некорректный адрес сервера в Base URL."))
     }
-    val isLocalHost = host == "localhost" ||
-        host == "127.0.0.1" ||
-        host == "10.0.2.2" ||
-        host.startsWith("192.168.") ||
-        host.startsWith("10.")
-    if (scheme != "https" && !(scheme == "http" && isLocalHost)) {
+    val isPrivate = isPrivateOrTailscaleHost(host)
+    if (scheme != "https" && !(scheme == "http" && isPrivate)) {
         return Result.failure(
-            IllegalArgumentException("Используйте HTTPS для внешних серверов (HTTP разрешён только для локальной сети).")
+            IllegalArgumentException("Используйте HTTPS для внешних серверов (HTTP разрешён только для локальной сети и Tailscale).")
         )
     }
     return Result.success(trimmed)
 }
 
+fun isTailscaleHost(rawHost: String): Boolean {
+    val host = rawHost.trim().lowercase().removeSuffix(".")
+    if (host.endsWith(".ts.net") || host == "ts.net") return true
+    val parts = host.split(".")
+    if (parts.size != 4) return false
+    val octets = parts.map { it.toIntOrNull() ?: return false }
+    if (octets.any { it !in 0..255 }) return false
+    // Tailscale CGNAT range: 100.64.0.0/10 (100.64.0.0 – 100.127.255.255)
+    return octets[0] == 100 && octets[1] in 64..127
+}
+
+fun isPrivateOrTailscaleHost(rawHost: String): Boolean {
+    val host = rawHost.trim().lowercase()
+    return host == "localhost" ||
+        host == "127.0.0.1" ||
+        host == "10.0.2.2" ||
+        host.startsWith("192.168.") ||
+        host.startsWith("10.") ||
+        isTailscaleHost(host)
+}
+
 fun isLocalHttpEndpoint(baseUrl: String): Boolean {
     val uri = runCatching { URI(baseUrl.trim()) }.getOrNull() ?: return false
     val host = uri.host?.lowercase().orEmpty()
-    return uri.scheme?.lowercase() == "http" && (
-        host == "localhost" ||
-            host == "127.0.0.1" ||
-            host == "10.0.2.2" ||
-            host.startsWith("192.168.") ||
-            host.startsWith("10.")
-        )
+    return uri.scheme?.lowercase() == "http" && isPrivateOrTailscaleHost(host)
+}
+
+/**
+ * Returns true when the URL points to a LAN, localhost, or Tailscale host (HTTP or HTTPS).
+ * Used to make API keys optional on private home servers secured by Tailscale.
+ */
+fun isPrivateOrTailscaleEndpoint(baseUrl: String): Boolean {
+    val uri = runCatching { URI(baseUrl.trim()) }.getOrNull() ?: return false
+    val scheme = uri.scheme?.lowercase().orEmpty()
+    val host = uri.host?.lowercase().orEmpty()
+    return (scheme == "http" || scheme == "https") && isPrivateOrTailscaleHost(host)
+}
+
+fun isTailscaleEndpoint(baseUrl: String): Boolean {
+    val uri = runCatching { URI(baseUrl.trim()) }.getOrNull() ?: return false
+    val host = uri.host?.lowercase().orEmpty()
+    return isTailscaleHost(host)
 }

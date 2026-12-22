@@ -388,6 +388,16 @@ fun ReaderScreen(
                             onClose = { readerViewModel.ttsController.stop(hideBar = true) }
                         )
                     }
+
+                    // Background saved-chapter audiobook mini-player (speed 0.75-2.0x + sleep timer)
+                    val audiobookPlaybackState by com.example.engine.AudiobookPlaybackService.playbackState.collectAsState()
+                    AnimatedVisibility(visible = audiobookPlaybackState.active && !ttsState.visible) {
+                        AudiobookMiniPlayerBar(
+                            playbackState = audiobookPlaybackState,
+                            defaultExpanded = false,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
+                    }
                 }
 
                 // Top HUD overlay

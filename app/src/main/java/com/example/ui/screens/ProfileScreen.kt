@@ -77,7 +77,7 @@ import com.example.data.BookCompanionStore
 import com.example.data.GeminiSettingsStore
 import com.example.data.ReaderFont
 import com.example.data.ReaderTheme
-import com.example.data.isLocalHttpEndpoint
+import com.example.data.isPrivateOrTailscaleEndpoint
 import com.example.data.normalizeOpenAiBaseUrl
 import com.example.ui.CloudAccountState
 import com.example.ui.theme.LiterataFontFamily
@@ -552,7 +552,7 @@ fun ProfileScreen(
                                         viewModel.showToast("Укажите название основной модели ниже.")
                                         return@Button
                                     }
-                                    if (trimmedKey.isEmpty() && !isLocalHttpEndpoint(normalizedUrl)) {
+                                    if (trimmedKey.isEmpty() && !isPrivateOrTailscaleEndpoint(normalizedUrl)) {
                                         viewModel.showToast("Введите API ключ для ${activeProvider.shortName}.")
                                         return@Button
                                     }

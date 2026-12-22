@@ -20,7 +20,7 @@ data class GeminiConfig(
         get() = if (provider == AiProvider.CUSTOM) {
             primaryModel.isNotBlank() &&
                 effectiveBaseUrl.isNotBlank() &&
-                (apiKey.isNotBlank() || isLocalHttpEndpoint(effectiveBaseUrl))
+                (apiKey.isNotBlank() || isPrivateOrTailscaleEndpoint(effectiveBaseUrl))
         } else {
             apiKey.isNotBlank()
         }
@@ -153,7 +153,7 @@ class GeminiSettingsStore(context: Context) {
         if (model.isBlank()) return false
         return if (provider == NeuralTtsProvider.CUSTOM) {
             val url = prefs.getString(KEY_TTS_CUSTOM_BASE_URL, "").orEmpty().trim()
-            url.isNotBlank() && (getDedicatedTtsApiKey(provider).isNotBlank() || isLocalHttpEndpoint(url))
+            url.isNotBlank() && (getDedicatedTtsApiKey(provider).isNotBlank() || isPrivateOrTailscaleEndpoint(url))
         } else {
             getEffectiveTtsApiKey(provider).isNotBlank()
         }
@@ -206,7 +206,7 @@ class GeminiSettingsStore(context: Context) {
             if (p == AiProvider.CUSTOM) {
                 val u = prefs.getString(KEY_CUSTOM_BASE_URL, "").orEmpty().trim()
                 val m = prefs.getString(primaryModelPrefKey(p), "").orEmpty().trim()
-                m.isNotBlank() && u.isNotBlank() && (readApiKey(p).isNotBlank() || isLocalHttpEndpoint(u))
+                m.isNotBlank() && u.isNotBlank() && (readApiKey(p).isNotBlank() || isPrivateOrTailscaleEndpoint(u))
             } else {
                 readApiKey(p).isNotBlank()
             }

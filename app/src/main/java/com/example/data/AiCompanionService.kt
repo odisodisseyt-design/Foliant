@@ -382,7 +382,7 @@ class AiCompanionService(
             throw IllegalStateException("Укажите модель озвучки для ${provider.shortName} в Профиле → «Нейро-диктор».")
         }
         val apiKey = explicitApiKey.trim().ifBlank { settingsStore.getEffectiveTtsApiKey(provider) }
-        if (apiKey.isBlank() && !isLocalHttpEndpoint(baseUrl)) {
+        if (apiKey.isBlank() && !isPrivateOrTailscaleEndpoint(baseUrl)) {
             throw IllegalStateException("Укажите API ключ для ${provider.shortName} в Профиле → «Нейро-диктор».")
         }
         try {
@@ -394,7 +394,9 @@ class AiCompanionService(
                 text = cleanText,
                 voice = voiceName.trim(),
                 includeFormatAndVoice = true,
-                instructions = customInstruction?.takeIf { provider == NeuralTtsProvider.OPENAI && it.isNotBlank() }
+                instructions = customInstruction?.takeIf {
+                    (provider == NeuralTtsProvider.OPENAI || provider == NeuralTtsProvider.CUSTOM) && it.isNotBlank()
+                }
             )
         } catch (e: CancellationException) {
             throw e

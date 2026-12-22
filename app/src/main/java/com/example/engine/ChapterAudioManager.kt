@@ -10,6 +10,7 @@ import com.example.data.AiCompanionService
 import com.example.data.AudioContainer
 import com.example.data.BookCompanionData
 import com.example.data.BookCompanionStore
+import com.example.data.BookNarratorProfile
 import com.example.data.BookRecord
 import com.example.data.BookVoiceCast
 import com.example.data.ChapterCastScript
@@ -20,6 +21,9 @@ import com.example.data.NARRATOR_ROLE_ID
 import com.example.data.NarrationCastMode
 import com.example.data.NeuralTtsProvider
 import com.example.data.ParsedBook
+import com.example.data.QWEN_MODEL_BASE_0_6B
+import com.example.data.QWEN_MODEL_BASE_1_7B
+import com.example.data.QwenTtsServerClient
 import com.example.data.TextDisplayMode
 import com.example.data.TtsEngineMode
 import com.example.data.TtsVoiceStyle
@@ -99,7 +103,8 @@ class ChapterAudioManager(
     private val settingsStore: GeminiSettingsStore,
     private val companionService: AiCompanionService,
     private val companionStore: BookCompanionStore,
-    val audiobookStore: AudiobookLibraryStore = AudiobookLibraryStore(context)
+    val audiobookStore: AudiobookLibraryStore = AudiobookLibraryStore(context),
+    val qwenServerClient: QwenTtsServerClient = QwenTtsServerClient(settingsStore)
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -110,6 +115,18 @@ class ChapterAudioManager(
     private val _castMap = MutableStateFlow<Map<String, BookVoiceCast>>(emptyMap())
     val castMap: StateFlow<Map<String, BookVoiceCast>> = _castMap.asStateFlow()
 
+    private val _narratorProfileMap = MutableStateFlow<Map<String, BookNarratorProfile>>(emptyMap())
+    val narratorProfileMap: StateFlow<Map<String, BookNarratorProfile>> = _narratorProfileMap.asStateFlow()
+
+    private val _chapterSegmentsMap = MutableStateFlow<Map<String, List<ChapterSegmentMeta>>>(emptyMap())
+    val chapterSegmentsMap: StateFlow<Map<String, List<ChapterSegmentMeta>>> = _chapterSegmentsMap.asStateFlow()
+
+    private val _regeneratingSegmentKey = MutableStateFlow<String?>(null)
+    val regeneratingSegmentKey: StateFlow<String?> = _regeneratingSegmentKey.asStateFlow()
+
+    private val _playingSegmentKey = MutableStateFlow<String?>(null)
+    val playingSegmentKey: StateFlow<String?> = _playingSegmentKey.asStateFlow()
+
     private val _previewingRoleId = MutableStateFlow<String?>(null)
     val previewingRoleId: StateFlow<String?> = _previewingRoleId.asStateFlow()
 
@@ -119,7 +136,6 @@ class ChapterAudioManager(
     private val jobs = mutableMapOf<String, Job>()
     private var previewPlayer: MediaPlayer? = null
     private var previewTrack: AudioTrack? = null
-    private var savedChapterPlayer: MediaPlayer? = null
     private var previewJob: Job? = null
 
     fun buildItemsForChapter(
@@ -148,9 +164,12 @@ class ChapterAudioManager(
         val existing = _progressMap.value[bookId]
         if (existing?.running == true || existing?.analyzingCast == true) return
         scope.launch {
-            // Load saved multi-voice cast map if present
+            // Load saved multi-voice cast map and per-book narrator profile if present
             audiobookStore.loadVoiceCast(bookId)?.let { savedCast ->
                 _castMap.update { it + (bookId to savedCast) }
+            }
+            audiobookStore.loadNarratorProfile(bookId)?.let { profile ->
+                _narratorProfileMap.update { it + (bookId to profile) }
             }
 
             val saved = settingsStore.getTtsSettings()
@@ -454,7 +473,183 @@ class ChapterAudioManager(
         }
     }
 
+    fun playSampleBytes(bytes: ByteArray, sampleRate: Int = 24000, container: AudioContainer = AudioContainer.WAV) {
+        scope.launch {
+            runCatching { playPreviewAudio(bytes, sampleRate, container) }
+                .onFailure { Log.w(TAG, "Failed to play voice sample", it) }
+        }
+    }
+
+    fun saveNarratorProfile(bookId: String, profile: BookNarratorProfile) {
+        _narratorProfileMap.update { it + (bookId to profile) }
+        scope.launch {
+            audiobookStore.saveNarratorProfile(bookId, profile)
+        }
+    }
+
+    fun loadChapterSegments(bookId: String, chapterIndex: Int) {
+        val key = "${bookId}_$chapterIndex"
+        scope.launch {
+            val manifest = audiobookStore.loadChapterManifest(bookId, chapterIndex)
+            if (manifest != null) {
+                _chapterSegmentsMap.update { it + (key to manifest.segments) }
+            }
+        }
+    }
+
+    fun playSegmentAudio(
+        bookId: String,
+        chapterIndex: Int,
+        segmentIndex: Int,
+        onError: (String) -> Unit = {}
+    ) {
+        val key = "${bookId}_${chapterIndex}_$segmentIndex"
+        if (_playingSegmentKey.value == key) {
+            stopPreview()
+            return
+        }
+        val file = audiobookStore.getSegmentAudioFile(bookId, chapterIndex, segmentIndex)
+        if (file == null) {
+            onError("Фрагмент не найден. Попробуйте переозвучить абзац.")
+            return
+        }
+        AudiobookPlaybackService.pause(appContext)
+        stopPreview()
+        _playingSegmentKey.value = key
+        scope.launch {
+            runCatching {
+                val bytes = file.readBytes()
+                val container = when (file.extension.lowercase()) {
+                    "pcm" -> AudioContainer.PCM_24K
+                    "wav" -> AudioContainer.WAV
+                    "ogg" -> AudioContainer.OGG
+                    else -> AudioContainer.MP3
+                }
+                val rate = audiobookStore.loadChapterManifest(bookId, chapterIndex)?.sampleRate ?: 24000
+                playPreviewAudio(bytes, rate, container)
+            }.onFailure { e ->
+                withContext(Dispatchers.Main) {
+                    onError(e.localizedMessage ?: "Не удалось проиграть абзац.")
+                }
+            }
+            if (_playingSegmentKey.value == key) {
+                _playingSegmentKey.value = null
+            }
+        }
+    }
+
+    fun regenerateSegment(
+        book: BookRecord,
+        chapterIndex: Int,
+        segmentIndex: Int,
+        customPronunciationText: String,
+        onComplete: ((Result<SavedChapterAudioManifest>) -> Unit)? = null
+    ) {
+        val segKey = "${book.id}_${chapterIndex}_$segmentIndex"
+        if (_regeneratingSegmentKey.value != null) return
+        _regeneratingSegmentKey.value = segKey
+
+        scope.launch {
+            try {
+                val manifest = audiobookStore.loadChapterManifest(book.id, chapterIndex)
+                    ?: throw IllegalStateException("Манифест главы не найден.")
+                val meta = manifest.segments.getOrNull(segmentIndex)
+                    ?: throw IllegalStateException("Абзац не найден в сохранённой главе.")
+
+                val saved = settingsStore.getTtsSettings()
+                val provider = saved.neuralTtsProvider
+                val narrator = _narratorProfileMap.value[book.id] ?: audiobookStore.loadNarratorProfile(book.id)
+                val model = resolveEffectiveModel(provider, saved.neuralTtsModel, narrator)
+                val baseUrl = saved.neuralTtsCustomBaseUrl
+                val style = saved.geminiVoiceStyle
+
+                val cast = _castMap.value[book.id] ?: audiobookStore.loadVoiceCast(book.id)
+                val role = if (manifest.isMultiVoice) {
+                    cast?.roles?.firstOrNull { it.id == meta.roleId }
+                } else null
+                val effVoice = role?.voiceId?.takeIf { it.isNotBlank() }
+                    ?: manifest.narratorVoiceId.takeIf { it.isNotBlank() }
+                    ?: narrator?.voiceId?.takeIf { it.isNotBlank() }
+                    ?: if (provider == NeuralTtsProvider.GEMINI) saved.geminiVoiceName else saved.neuralTtsVoice
+                val effInstruction = role?.styleInstruction?.takeIf { it.isNotBlank() }
+                    ?: narrator?.styleInstruction?.takeIf { it.isNotBlank() }
+
+                val rawText = customPronunciationText.trim().ifBlank { meta.text }
+                val textToSpeak = RussianTtsProsody.normalizeForRussianSpeech(rawText).ifBlank { rawText }
+
+                val audio = companionService.synthesizeSpeech(
+                    provider = provider,
+                    text = textToSpeak,
+                    model = model,
+                    voiceName = effVoice,
+                    style = style,
+                    customBaseUrl = baseUrl,
+                    customInstruction = effInstruction
+                )
+
+                val updatedManifest = audiobookStore.replaceSegmentAndRebuildChapter(
+                    bookId = book.id,
+                    chapterIndex = chapterIndex,
+                    segmentIndex = segmentIndex,
+                    newBytes = audio.pcmBytes,
+                    newContainer = audio.container,
+                    pronunciationOverride = customPronunciationText.trim(),
+                    sampleRate = audio.sampleRate
+                ) ?: throw IllegalStateException("Не удалось пересобрать аудиофайл главы.")
+
+                _chapterSegmentsMap.update { it + ("${book.id}_$chapterIndex" to updatedManifest.segments) }
+                _progressMap.update { map ->
+                    val bp = map[book.id] ?: return@update map
+                    val updatedChapters = bp.chapters.map { ch ->
+                        if (ch.chapterIndex == chapterIndex) {
+                            ch.copy(
+                                status = ChapterAudioStatus.READY,
+                                fileSizeBytes = updatedManifest.sizeBytes,
+                                fileExtension = updatedManifest.extension
+                            )
+                        } else ch
+                    }
+                    map + (book.id to bp.copy(
+                        chapters = updatedChapters,
+                        bookAudioBytes = audiobookStore.getBookAudioBytes(book.id),
+                        statusText = "Абзац ${segmentIndex + 1} в гл. ${chapterIndex + 1} переозвучен и глава пересобрана."
+                    ))
+                }
+                withContext(Dispatchers.Main) {
+                    onComplete?.invoke(Result.success(updatedManifest))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Segment regeneration failed for $segKey", e)
+                withContext(Dispatchers.Main) {
+                    onComplete?.invoke(Result.failure(e))
+                }
+            } finally {
+                if (_regeneratingSegmentKey.value == segKey) {
+                    _regeneratingSegmentKey.value = null
+                }
+            }
+        }
+    }
+
+    private fun resolveEffectiveModel(
+        provider: NeuralTtsProvider,
+        configuredModel: String,
+        narratorProfile: BookNarratorProfile?
+    ): String {
+        val base = configuredModel.trim().ifBlank { provider.defaultModel }
+        if (provider == NeuralTtsProvider.CUSTOM && narratorProfile != null) {
+            val pref = narratorProfile.preferredBaseModel.trim()
+            if (pref == QWEN_MODEL_BASE_1_7B || pref == QWEN_MODEL_BASE_0_6B) {
+                return pref
+            }
+        }
+        return base
+    }
+
     fun stopPreview() {
+        _playingSegmentKey.value = null
         runCatching { previewTrack?.stop(); previewTrack?.release() }
         previewTrack = null
         runCatching { previewPlayer?.stop(); previewPlayer?.release() }
@@ -477,8 +672,11 @@ class ChapterAudioManager(
 
         val saved = settingsStore.getTtsSettings()
         val provider = saved.neuralTtsProvider
-        val model = saved.neuralTtsModel.ifBlank { provider.defaultModel }
-        val voice = if (provider == NeuralTtsProvider.GEMINI) saved.geminiVoiceName else saved.neuralTtsVoice
+        val narratorProfile = _narratorProfileMap.value[book.id] ?: audiobookStore.loadNarratorProfile(book.id)
+        val model = resolveEffectiveModel(provider, saved.neuralTtsModel, narratorProfile)
+        val voice = narratorProfile?.voiceId?.takeIf {
+            castMode == NarrationCastMode.SINGLE_VOICE && it.isNotBlank()
+        } ?: if (provider == NeuralTtsProvider.GEMINI) saved.geminiVoiceName else saved.neuralTtsVoice
         val style = saved.geminiVoiceStyle
         val baseUrl = saved.neuralTtsCustomBaseUrl
         val cacheModelKey = buildNeuralTtsCacheModelKey(provider, baseUrl, model)
@@ -607,6 +805,7 @@ class ChapterAudioManager(
                     )
 
                     val chapterChunks = mutableListOf<ByteArray>()
+                    val chapterSegmentMetas = mutableListOf<ChapterSegmentMeta>()
                     var chapterContainer = AudioContainer.MP3
                     var chapterSampleRate = 24000
                     val isMulti = castMode == NarrationCastMode.MULTI_VOICE
@@ -616,8 +815,14 @@ class ChapterAudioManager(
                         val seg = segments[sIdx]
                         val role = if (isMulti) roleMap[seg.roleId] ?: roleMap[NARRATOR_ROLE_ID] else null
                         val effVoice = role?.voiceId?.takeIf { it.isNotBlank() } ?: voice
-                        val effInstruction = role?.styleInstruction?.takeIf { isMulti && it.isNotBlank() }
-                        val effStyleKey = if (effInstruction != null) "role_${role.id}" else styleKey
+                        val effInstruction = if (isMulti) {
+                            role?.styleInstruction?.takeIf { it.isNotBlank() }
+                        } else {
+                            narratorProfile?.styleInstruction?.takeIf { it.isNotBlank() }
+                        }
+                        val effStyleKey = if (effInstruction != null) {
+                            if (isMulti && role != null) "role_${role.id}" else "narrator_${effVoice}"
+                        } else styleKey
                         val norm = RussianTtsProsody.normalizeForRussianSpeech(seg.text).ifBlank { seg.text }
 
                         val chunkBytes: ByteArray
@@ -660,6 +865,15 @@ class ChapterAudioManager(
                         }
                         if (chunkBytes.isNotEmpty()) {
                             chapterChunks.add(chunkBytes)
+                            chapterSegmentMetas.add(
+                                ChapterSegmentMeta(
+                                    segmentIndex = chapterSegmentMetas.size,
+                                    paragraphIndex = seg.paragraphIndex,
+                                    roleId = role?.id ?: seg.roleId,
+                                    roleName = role?.name ?: seg.roleName,
+                                    text = seg.text
+                                )
+                            )
                         }
                         val done = sIdx + 1
                         currentStates[chIdx] = currentStates[chIdx].copy(
@@ -680,18 +894,23 @@ class ChapterAudioManager(
 
                     if (!isActive) break
 
-                    // Save complete playable + shareable chapter file persistently in filesDir/audiobooks/<bookId>/
-                    val manifest = audiobookStore.saveMergedChapterAudio(
+                    // Save complete playable + shareable chapter file AND individual segments for single-paragraph regeneration
+                    val manifest = audiobookStore.saveChapterWithSegments(
                         bookId = book.id,
                         chapterIndex = chIdx,
                         title = chTitle,
                         container = chapterContainer,
                         chunks = chapterChunks,
+                        segmentMetas = chapterSegmentMetas,
                         isMultiVoice = isMulti,
                         providerName = provider.shortName,
                         modelName = model,
+                        narratorVoiceId = if (isMulti) "" else voice,
                         sampleRate = chapterSampleRate
                     )
+                    if (manifest != null) {
+                        _chapterSegmentsMap.update { it + ("${book.id}_$chIdx" to manifest.segments) }
+                    }
 
                     currentStates[chIdx] = currentStates[chIdx].copy(
                         status = ChapterAudioStatus.READY,
@@ -781,47 +1000,39 @@ class ChapterAudioManager(
     fun playSavedChapterFile(
         bookId: String,
         chapterIndex: Int,
+        bookTitle: String = "",
+        chapterTitle: String = "",
+        resumeFromBookmark: Boolean = true,
         onError: (String) -> Unit = {}
     ): Boolean {
         val file = audiobookStore.getSavedChapterAudioFile(bookId, chapterIndex) ?: return false
-        val key = "${bookId}_$chapterIndex"
-        if (_playingSavedKey.value == key) {
-            stopSavedChapterPlayback()
+        val pb = AudiobookPlaybackService.playbackState.value
+        if (pb.active && pb.bookId == bookId && pb.chapterIndex == chapterIndex) {
+            AudiobookPlaybackService.togglePlayPause(appContext)
+            _playingSavedKey.value = if (!pb.isPlaying) "${bookId}_$chapterIndex" else null
             return true
         }
-        stopSavedChapterPlayback()
         stopPreview()
         return runCatching {
-            val player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                setDataSource(file.absolutePath)
-                setOnCompletionListener {
-                    it.release()
-                    if (savedChapterPlayer === it) {
-                        savedChapterPlayer = null
-                        _playingSavedKey.value = null
-                    }
-                }
-                prepare()
-                start()
-            }
-            savedChapterPlayer = player
-            _playingSavedKey.value = key
+            val manifest = audiobookStore.loadChapterManifest(bookId, chapterIndex)
+            AudiobookPlaybackService.playChapter(
+                context = appContext,
+                bookId = bookId,
+                bookTitle = bookTitle.ifBlank { "Фолиант" },
+                chapterIndex = chapterIndex,
+                chapterTitle = chapterTitle.ifBlank { manifest?.title ?: "Глава ${chapterIndex + 1}" },
+                resumeFromBookmark = resumeFromBookmark
+            )
+            _playingSavedKey.value = "${bookId}_$chapterIndex"
             true
         }.onFailure { e ->
-            Log.w(TAG, "Failed to play saved chapter file", e)
-            onError("Не удалось воспроизвести файл главы: ${e.localizedMessage}")
+            Log.w(TAG, "Failed to start background playback service", e)
+            onError("Не удалось запустить фоновый плеер: ${e.localizedMessage}")
         }.getOrDefault(false)
     }
 
     fun stopSavedChapterPlayback() {
-        runCatching { savedChapterPlayer?.stop(); savedChapterPlayer?.release() }
-        savedChapterPlayer = null
+        AudiobookPlaybackService.stop(appContext)
         _playingSavedKey.value = null
     }
 
@@ -833,10 +1044,12 @@ class ChapterAudioManager(
         ttsController: TtsController,
         forceEngineMode: TtsEngineMode? = null
     ) {
-        // Prefer saved offline chapter audio file (supports multi-voice & offline playback!)
+        // Prefer saved offline chapter audio file via foreground AudiobookPlaybackService
         if (audiobookStore.getSavedChapterAudioFile(book.id, chapterIndex) != null) {
             ttsController.stop()
-            if (playSavedChapterFile(book.id, chapterIndex)) return
+            val chTitle = parsedBook.chapters.getOrNull(chapterIndex)?.title.orEmpty()
+                .ifBlank { "Глава ${chapterIndex + 1}" }
+            if (playSavedChapterFile(book.id, chapterIndex, book.title, chTitle)) return
         }
         val items = buildItemsForChapter(parsedBook, chapterIndex, companionData)
         if (items.isEmpty()) return
