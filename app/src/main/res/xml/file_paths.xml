@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Temporary APK downloaded from GitHub Releases for in-app update installer -->
+    <cache-path
+        name="app_updates"
+        path="updates/" />
+    <!-- Saved persistent audiobook chapter files for Android Share Sheet export -->
+    <files-path
+        name="audiobooks"
+        path="audiobooks/" />
+</paths>

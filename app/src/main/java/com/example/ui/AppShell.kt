@@ -78,6 +78,7 @@ import com.example.data.LOCAL_USER_ID
 import com.example.data.LocalFoliantRepository
 import com.example.engine.BookStorage
 import com.example.engine.ChapterAudioManager
+import com.example.engine.GitHubUpdateManager
 import com.example.engine.TtsController
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.ProfileScreen
@@ -193,9 +194,11 @@ fun FoliantAppRoot() {
             companionStore = companionStore
         )
     }
+    val updateManager = remember(appContext) { GitHubUpdateManager(appContext) }
 
-    DisposableEffect(ttsController, chapterAudioManager) {
+    DisposableEffect(ttsController, chapterAudioManager, updateManager) {
         onDispose {
+            updateManager.release()
             chapterAudioManager.release()
             ttsController.release()
         }
@@ -401,6 +404,7 @@ fun FoliantAppRoot() {
                                             companionService = companionService,
                                             chapterAudioManager = chapterAudioManager,
                                             ttsController = ttsController,
+                                            updateManager = updateManager,
                                             cloudAccount = accountState,
                                             onSignIn = onGoogleSignIn,
                                             onSignOut = onGoogleSignOut,
@@ -459,6 +463,7 @@ fun FoliantAppRoot() {
                                         companionService = companionService,
                                         chapterAudioManager = chapterAudioManager,
                                         ttsController = ttsController,
+                                        updateManager = updateManager,
                                         cloudAccount = accountState,
                                         onSignIn = onGoogleSignIn,
                                         onSignOut = onGoogleSignOut,
@@ -492,6 +497,7 @@ private fun HomeTabContent(
     companionService: AiCompanionService,
     chapterAudioManager: ChapterAudioManager,
     ttsController: TtsController,
+    updateManager: GitHubUpdateManager,
     cloudAccount: CloudAccountState,
     onSignIn: () -> Unit,
     onSignOut: () -> Unit,
@@ -527,6 +533,8 @@ private fun HomeTabContent(
             companionStore = companionStore,
             aiRepository = aiRepository,
             companionService = companionService,
+            updateManager = updateManager,
+            audiobookStore = chapterAudioManager.audiobookStore,
             cloudAccount = cloudAccount,
             onGoogleSignIn = onSignIn,
             onGoogleSignOut = onSignOut,

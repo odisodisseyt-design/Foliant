@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
@@ -36,6 +38,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -55,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,6 +68,7 @@ import com.example.data.AiCompanionService
 import com.example.data.BookCompanionData
 import com.example.data.BookRecord
 import com.example.data.GeminiSettingsStore
+import com.example.data.NarrationCastMode
 import com.example.data.NeuralTtsProvider
 import com.example.data.ParsedBook
 import com.example.data.TtsEngineMode
@@ -76,6 +81,7 @@ import com.example.engine.TtsController
 import com.example.ui.theme.LiterataFontFamily
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 /**
  * Dedicated sheet for choosing voice operator/model and generating chapter-by-chapter
@@ -98,16 +104,21 @@ fun ChapterAudioSheet(
     onOpenBookAtChapter: ((Int) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val ttsSettings by geminiSettingsStore.ttsSettings.collectAsState()
     val ttsState by ttsController.state.collectAsState()
     val progressMap by chapterAudioManager.progressMap.collectAsState()
+    val castMap by chapterAudioManager.castMap.collectAsState()
+    val previewingRoleId by chapterAudioManager.previewingRoleId.collectAsState()
+    val playingSavedKey by chapterAudioManager.playingSavedKey.collectAsState()
 
     var parsedBook by remember(book.id, parsedBookPreloaded) { mutableStateOf(parsedBookPreloaded) }
     var parseError by remember(book.id) { mutableStateOf<String?>(null) }
     var startChapter by remember(book.id, initialChapterIndex) { mutableIntStateOf(initialChapterIndex.coerceAtLeast(0)) }
     var chapterDropdownOpen by remember { mutableStateOf(false) }
     var showOperatorSettings by remember { mutableStateOf(false) }
+    var castMode by remember(book.id) { mutableStateOf(NarrationCastMode.SINGLE_VOICE) }
 
     LaunchedEffect(book.id, parsedBookPreloaded) {
         if (parsedBookPreloaded != null) {
@@ -376,13 +387,72 @@ fun ChapterAudioSheet(
                         }
                     }
 
+                    // Narration mode: Single narrator vs Experimental multi-voice cast
+                    Text("Режим озвучки", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        NarrationCastMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = castMode == mode,
+                                onClick = { castMode = mode },
+                                label = { Text(mode.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cast_mode_chip_${mode.name.lowercase()}")
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = castMode == NarrationCastMode.MULTI_VOICE) {
+                        MultiVoiceCastEditor(
+                            cast = castMap[book.id],
+                            activeChapterIndex = safeStart,
+                            provider = activeProvider,
+                            isAnalyzing = bookProgress?.analyzingCast == true,
+                            previewingRoleId = previewingRoleId,
+                            onAnalyzeChapter = {
+                                chapterAudioManager.analyzeCastForChapter(
+                                    book = book,
+                                    parsedBook = parsed,
+                                    chapterIndex = safeStart,
+                                    companionData = companionData,
+                                    onComplete = { res ->
+                                        res.onFailure { err ->
+                                            onShowMessage(err.localizedMessage ?: "Не удалось подобрать роли.")
+                                        }
+                                    }
+                                )
+                            },
+                            onUpdateRole = { roleId, voiceId, styleInstruction ->
+                                chapterAudioManager.updateRole(book.id, roleId, voiceId, styleInstruction)
+                            },
+                            onMergeRole = { src, target ->
+                                chapterAudioManager.mergeRoleInto(book.id, src, target)
+                            },
+                            onPreviewRole = { role ->
+                                if (!isReadyProvider) {
+                                    showOperatorSettings = true
+                                    onShowMessage("Сначала настройте ключ или сервер ${activeProvider.shortName}.")
+                                    return@MultiVoiceCastEditor
+                                }
+                                chapterAudioManager.previewRoleVoice(role) { err ->
+                                    onShowMessage(err)
+                                }
+                            }
+                        )
+                    }
+
                     // Main action buttons
                     val isRunning = bookProgress?.running == true
+                    val isAnalyzing = bookProgress?.analyzingCast == true
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (isRunning) {
+                        if (isRunning || isAnalyzing) {
                             OutlinedButton(
                                 onClick = { chapterAudioManager.stopGenerating(book.id) },
                                 shape = RoundedCornerShape(12.dp),
@@ -407,7 +477,8 @@ fun ChapterAudioSheet(
                                         book = book,
                                         parsedBook = parsed,
                                         startChapterIndex = safeStart,
-                                        companionData = companionData
+                                        companionData = companionData,
+                                        castMode = castMode
                                     )
                                 },
                                 shape = RoundedCornerShape(12.dp),
@@ -418,7 +489,11 @@ fun ChapterAudioSheet(
                             ) {
                                 Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Озвучить по главам")
+                                Text(
+                                    if (castMode == NarrationCastMode.MULTI_VOICE) "Озвучить по ролям" else "Озвучить по главам",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
 
@@ -484,16 +559,49 @@ fun ChapterAudioSheet(
                         }
                     }
 
-                    // Chapter list with instant Play on ready chapters
+                    // Chapter list with persistent size, instant Play, Share Export, and Delete
                     val chapterStates = bp?.chapters
-                    Text(
-                        text = "Главы (${chapters.size})",
-                        style = MaterialTheme.typography.titleSmall
-                    )
+                    val totalBookBytes = bp?.bookAudioBytes ?: 0L
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Главы (${chapters.size})",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            if (totalBookBytes > 0L) {
+                                Text(
+                                    text = "Папка книги: ${formatAudioSize(totalBookBytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                        }
+                        if (totalBookBytes > 0L && !isRunning) {
+                            TextButton(
+                                onClick = {
+                                    chapterAudioManager.deleteBookAudio(book.id)
+                                    onShowMessage("Аудиофайлы этой книги удалены.")
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("delete_book_audio_button")
+                            ) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Очистить")
+                            }
+                        }
+                    }
+
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         chapters.forEachIndexed { idx, ch ->
                             val st = chapterStates?.getOrNull(idx)
                             val status = st?.status ?: ChapterAudioStatus.NONE
+                            val isPlayingThis = playingSavedKey == "${book.id}_$idx"
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = when (status) {
@@ -504,97 +612,157 @@ fun ChapterAudioSheet(
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Гл. ${idx + 1}. ${ch.title.ifBlank { "Без названия" }}",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        val sub = when (status) {
-                                            ChapterAudioStatus.READY -> "Готова — можно слушать сразу"
-                                            ChapterAudioStatus.GENERATING -> "Озвучивается: ${st?.doneParagraphs ?: 0}/${st?.totalParagraphs ?: 0} абз."
-                                            ChapterAudioStatus.QUEUED -> "В очереди"
-                                            ChapterAudioStatus.ERROR -> st?.errorMessage ?: "Ошибка озвучки"
-                                            ChapterAudioStatus.NONE -> {
-                                                val done = st?.doneParagraphs ?: 0
-                                                val total = st?.totalParagraphs ?: 0
-                                                if (done > 0 && total > 0) "В кэше: $done/$total абз." else "Не озвучена"
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Гл. ${idx + 1}. ${ch.title.ifBlank { "Без названия" }}",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val sub = when (status) {
+                                                ChapterAudioStatus.READY -> buildString {
+                                                    append(if (isPlayingThis) "Сейчас играет" else "Сохранена")
+                                                    if ((st?.fileSizeBytes ?: 0L) > 0L) {
+                                                        append(" · ${formatAudioSize(st!!.fileSizeBytes)}")
+                                                    }
+                                                    if (st?.isMultiVoice == true) append(" · по ролям")
+                                                    if (!st?.fileExtension.isNullOrBlank()) {
+                                                        append(" · ${st!!.fileExtension.uppercase()}")
+                                                    }
+                                                }
+                                                ChapterAudioStatus.GENERATING -> "Озвучивается: ${st?.doneParagraphs ?: 0}/${st?.totalParagraphs ?: 0}"
+                                                ChapterAudioStatus.QUEUED -> "В очереди"
+                                                ChapterAudioStatus.ERROR -> st?.errorMessage ?: "Ошибка озвучки"
+                                                ChapterAudioStatus.NONE -> {
+                                                    val done = st?.doneParagraphs ?: 0
+                                                    val total = st?.totalParagraphs ?: 0
+                                                    if (done > 0 && total > 0) "В кэше: $done/$total абз." else "Не озвучена"
+                                                }
                                             }
-                                        }
-                                        Text(
-                                            text = sub,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = when (status) {
-                                                ChapterAudioStatus.READY -> MaterialTheme.colorScheme.secondary
-                                                ChapterAudioStatus.ERROR -> MaterialTheme.colorScheme.error
-                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    when (status) {
-                                        ChapterAudioStatus.READY -> {
-                                            OutlinedButton(
-                                                onClick = {
-                                                    chapterAudioManager.playChapterNow(
-                                                        book = book,
-                                                        parsedBook = parsed,
-                                                        chapterIndex = idx,
-                                                        companionData = companionData,
-                                                        ttsController = ttsController,
-                                                        forceEngineMode = TtsEngineMode.NEURAL_GEMINI
-                                                    )
-                                                    onShowMessage("Воспроизведение главы ${idx + 1}")
+                                            Text(
+                                                text = sub,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = when (status) {
+                                                    ChapterAudioStatus.READY -> MaterialTheme.colorScheme.secondary
+                                                    ChapterAudioStatus.ERROR -> MaterialTheme.colorScheme.error
+                                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
                                                 },
-                                                shape = RoundedCornerShape(10.dp),
-                                                modifier = Modifier
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("play_ready_chapter_$idx")
-                                            ) {
-                                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(Modifier.width(4.dp))
-                                                Text("Слушать")
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Spacer(Modifier.width(4.dp))
+                                        when (status) {
+                                            ChapterAudioStatus.READY -> {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        chapterAudioManager.playChapterNow(
+                                                            book = book,
+                                                            parsedBook = parsed,
+                                                            chapterIndex = idx,
+                                                            companionData = companionData,
+                                                            ttsController = ttsController,
+                                                            forceEngineMode = TtsEngineMode.NEURAL_GEMINI
+                                                        )
+                                                    },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("play_ready_chapter_$idx")
+                                                ) {
+                                                    Icon(
+                                                        if (isPlayingThis) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(if (isPlayingThis) "Стоп" else "Слушать")
+                                                }
+                                            }
+                                            ChapterAudioStatus.GENERATING -> {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(20.dp),
+                                                    strokeWidth = 2.dp
+                                                )
+                                            }
+                                            ChapterAudioStatus.ERROR -> {
+                                                Icon(
+                                                    Icons.Rounded.ErrorOutline,
+                                                    contentDescription = "Ошибка",
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                            else -> {
+                                                TextButton(
+                                                    onClick = {
+                                                        startChapter = idx
+                                                        chapterAudioManager.playChapterNow(
+                                                            book = book,
+                                                            parsedBook = parsed,
+                                                            chapterIndex = idx,
+                                                            companionData = companionData,
+                                                            ttsController = ttsController
+                                                        )
+                                                        onShowMessage("Запущена глава ${idx + 1}")
+                                                    },
+                                                    modifier = Modifier.heightIn(min = 48.dp)
+                                                ) {
+                                                    Text("Вкл.")
+                                                }
                                             }
                                         }
-                                        ChapterAudioStatus.GENERATING -> {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(20.dp),
-                                                strokeWidth = 2.dp
-                                            )
-                                        }
-                                        ChapterAudioStatus.ERROR -> {
-                                            Icon(
-                                                Icons.Rounded.ErrorOutline,
-                                                contentDescription = "Ошибка",
-                                                tint = MaterialTheme.colorScheme.error,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                        else -> {
+                                    }
+
+                                    // Export / Delete row for saved persistent chapter files
+                                    if (status == ChapterAudioStatus.READY && (st?.fileSizeBytes ?: 0L) > 0L) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
                                             TextButton(
                                                 onClick = {
-                                                    startChapter = idx
-                                                    chapterAudioManager.playChapterNow(
-                                                        book = book,
-                                                        parsedBook = parsed,
+                                                    val ok = chapterAudioManager.audiobookStore.shareChapterAudio(
+                                                        context = context,
+                                                        bookId = book.id,
                                                         chapterIndex = idx,
-                                                        companionData = companionData,
-                                                        ttsController = ttsController
+                                                        bookTitle = book.title,
+                                                        chapterTitle = ch.title.ifBlank { "Глава ${idx + 1}" }
                                                     )
-                                                    onShowMessage("Запущена глава ${idx + 1}")
+                                                    if (!ok) onShowMessage("Файл главы не найден для экспорта.")
                                                 },
-                                                modifier = Modifier.heightIn(min = 48.dp)
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("share_chapter_audio_$idx")
                                             ) {
-                                                Text("Вкл.")
+                                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Экспорт")
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    chapterAudioManager.deleteChapterAudio(book.id, idx)
+                                                    onShowMessage("Аудио главы ${idx + 1} удалено.")
+                                                },
+                                                modifier = Modifier.testTag("delete_chapter_audio_$idx")
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.DeleteOutline,
+                                                    contentDescription = "Удалить аудио главы",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
                                             }
                                         }
                                     }
@@ -606,4 +774,10 @@ fun ChapterAudioSheet(
             }
         }
     }
+}
+
+private fun formatAudioSize(bytes: Long): String = when {
+    bytes < 1024L -> "$bytes Б"
+    bytes < 1024L * 1024L -> "${bytes / 1024L} КБ"
+    else -> String.format(Locale.ROOT, "%.1f МБ", bytes / (1024.0 * 1024.0))
 }

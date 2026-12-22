@@ -358,7 +358,8 @@ class AiCompanionService(
         voiceName: String,
         style: TtsVoiceStyle,
         customBaseUrl: String = "",
-        explicitApiKey: String = ""
+        explicitApiKey: String = "",
+        customInstruction: String? = null
     ): SynthesizedAudio = withContext(Dispatchers.IO) {
         val cleanText = text.trim().take(2400)
         if (cleanText.isEmpty()) {
@@ -370,7 +371,8 @@ class AiCompanionService(
                 voiceName = voiceName.ifBlank { provider.defaultVoice },
                 style = style,
                 preferredModel = model.ifBlank { DEFAULT_GEMINI_TTS_MODEL },
-                explicitApiKey = explicitApiKey
+                explicitApiKey = explicitApiKey,
+                customInstruction = customInstruction
             )
         }
         val rawUrl = if (provider == NeuralTtsProvider.CUSTOM) customBaseUrl else provider.defaultBaseUrl
@@ -391,7 +393,8 @@ class AiCompanionService(
                 model = effectiveModel,
                 text = cleanText,
                 voice = voiceName.trim(),
-                includeFormatAndVoice = true
+                includeFormatAndVoice = true,
+                instructions = customInstruction?.takeIf { provider == NeuralTtsProvider.OPENAI && it.isNotBlank() }
             )
         } catch (e: CancellationException) {
             throw e
@@ -405,7 +408,8 @@ class AiCompanionService(
                     model = effectiveModel,
                     text = cleanText,
                     voice = "",
-                    includeFormatAndVoice = false
+                    includeFormatAndVoice = false,
+                    instructions = null
                 )
             } else {
                 throw e
@@ -454,7 +458,8 @@ class AiCompanionService(
         model: String,
         text: String,
         voice: String,
-        includeFormatAndVoice: Boolean
+        includeFormatAndVoice: Boolean,
+        instructions: String? = null
     ): SynthesizedAudio {
         val body = JSONObject().apply {
             put("model", model)
@@ -463,6 +468,9 @@ class AiCompanionService(
                 put("response_format", "mp3")
                 if (voice.isNotBlank()) {
                     put("voice", voice)
+                }
+                if (!instructions.isNullOrBlank()) {
+                    put("instructions", instructions.take(400))
                 }
             }
         }.toString()
@@ -574,7 +582,8 @@ class AiCompanionService(
         voiceName: String,
         style: TtsVoiceStyle,
         preferredModel: String,
-        explicitApiKey: String = ""
+        explicitApiKey: String = "",
+        customInstruction: String? = null
     ): SynthesizedAudio = withContext(Dispatchers.IO) {
         val geminiKey = requireGeminiKeyForTts(explicitApiKey)
         val cleanText = text.trim().take(2400)
@@ -584,16 +593,17 @@ class AiCompanionService(
 
         val primary = preferredModel.trim().ifBlank { DEFAULT_GEMINI_TTS_MODEL }
         val fallback = FALLBACK_GEMINI_TTS_MODEL
+        val instruction = customInstruction?.takeIf { it.isNotBlank() } ?: style.instruction
 
         try {
-            return@withContext callTtsEndpoint(geminiKey, primary, cleanText, voiceName, style, includeSystemInstruction = true)
+            return@withContext callTtsEndpoint(geminiKey, primary, cleanText, voiceName, instruction, includeSystemInstruction = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: HttpStatusException) {
             // Some TTS endpoints reject system_instruction with 400; retry cleanly without it
             if (e.code == 400) {
                 try {
-                    return@withContext callTtsEndpoint(geminiKey, primary, cleanText, voiceName, style, includeSystemInstruction = false)
+                    return@withContext callTtsEndpoint(geminiKey, primary, cleanText, voiceName, instruction, includeSystemInstruction = false)
                 } catch (retryErr: CancellationException) {
                     throw retryErr
                 } catch (retryErr: Exception) {
@@ -611,10 +621,10 @@ class AiCompanionService(
         }
 
         try {
-            callTtsEndpoint(geminiKey, fallback, cleanText, voiceName, style, includeSystemInstruction = true)
+            callTtsEndpoint(geminiKey, fallback, cleanText, voiceName, instruction, includeSystemInstruction = true)
         } catch (e: HttpStatusException) {
             if (e.code == 400) {
-                callTtsEndpoint(geminiKey, fallback, cleanText, voiceName, style, includeSystemInstruction = false)
+                callTtsEndpoint(geminiKey, fallback, cleanText, voiceName, instruction, includeSystemInstruction = false)
             } else {
                 throw e
             }
@@ -626,14 +636,14 @@ class AiCompanionService(
         model: String,
         text: String,
         voiceName: String,
-        style: TtsVoiceStyle,
+        instructionText: String,
         includeSystemInstruction: Boolean
     ): SynthesizedAudio {
         val body = JSONObject().apply {
             if (includeSystemInstruction) {
                 put(
                     "system_instruction",
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", style.instruction)))
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", instructionText)))
                 )
             }
             put(
@@ -694,6 +704,202 @@ class AiCompanionService(
             return SynthesizedAudio(pcmBytes = pcm, sampleRate = sampleRate)
         }
         throw IOException("В ответе Gemini TTS не найден аудиопоток.")
+    }
+
+    // --- 5. Experimental AI Multi-Voice Casting Analyzer ---
+
+    suspend fun analyzeChapterVoices(
+        bookTitle: String,
+        chapterIndex: Int,
+        chapterTitle: String,
+        paragraphs: List<Pair<Int, String>>,
+        existingRoles: List<VoiceRoleProfile>,
+        ttsProvider: NeuralTtsProvider,
+        defaultVoice: String
+    ): Pair<List<VoiceRoleProfile>, ChapterCastScript> = withContext(Dispatchers.IO) {
+        val cfg = currentConfigOrAiLogic()
+        val availableVoices = suggestedVoicesForProvider(ttsProvider)
+        val narratorFallback = existingRoles.firstOrNull { it.isNarrator }
+            ?: defaultNarratorRole(ttsProvider, defaultVoice)
+
+        if (paragraphs.isEmpty()) {
+            return@withContext listOf(narratorFallback) to ChapterCastScript(
+                chapterIndex = chapterIndex,
+                segments = emptyList(),
+                analyzedAt = System.currentTimeMillis()
+            )
+        }
+
+        val voiceCatalogText = if (availableVoices.isNotEmpty()) {
+            availableVoices.joinToString("\n") { "- ${it.id}: ${it.hint}" }
+        } else {
+            "У этого оператора свободные ID голосов. Используй пустую строку или голос по умолчанию «${defaultVoice.ifBlank { ttsProvider.defaultVoice }}»."
+        }
+
+        val roleSchema = JSONObject()
+            .put("type", "OBJECT")
+            .put("properties", JSONObject()
+                .put("id", JSONObject().put("type", "STRING"))
+                .put("name", JSONObject().put("type", "STRING"))
+                .put("genderAgeHint", JSONObject().put("type", "STRING"))
+                .put("voiceId", JSONObject().put("type", "STRING"))
+                .put("styleInstruction", JSONObject().put("type", "STRING"))
+            )
+            .put("required", JSONArray(listOf("id", "name", "genderAgeHint", "voiceId", "styleInstruction")))
+
+        val segmentSchema = JSONObject()
+            .put("type", "OBJECT")
+            .put("properties", JSONObject()
+                .put("paragraphIndex", JSONObject().put("type", "INTEGER"))
+                .put("roleId", JSONObject().put("type", "STRING"))
+                .put("text", JSONObject().put("type", "STRING"))
+            )
+            .put("required", JSONArray(listOf("paragraphIndex", "roleId", "text")))
+
+        val fullSchema = JSONObject()
+            .put("type", "OBJECT")
+            .put("properties", JSONObject()
+                .put("roles", JSONObject().put("type", "ARRAY").put("items", roleSchema))
+                .put("segments", JSONObject().put("type", "ARRAY").put("items", segmentSchema))
+            )
+            .put("required", JSONArray(listOf("roles", "segments")))
+
+        val mergedRoles = linkedMapOf<String, VoiceRoleProfile>()
+        existingRoles.forEach { mergedRoles[it.id] = it }
+        if (NARRATOR_ROLE_ID !in mergedRoles) {
+            mergedRoles[NARRATOR_ROLE_ID] = narratorFallback
+        }
+
+        val allSegments = mutableListOf<ChapterVoiceSegment>()
+
+        // Chunk paragraphs so even long chapters stay well inside structured JSON output limits
+        val chunks = mutableListOf<List<Pair<Int, String>>>()
+        var current = mutableListOf<Pair<Int, String>>()
+        var charSum = 0
+        for (p in paragraphs) {
+            if (current.isNotEmpty() && (charSum + p.second.length > 3200 || current.size >= 14)) {
+                chunks.add(current)
+                current = mutableListOf()
+                charSum = 0
+            }
+            current.add(p)
+            charSum += p.second.length
+        }
+        if (current.isNotEmpty()) chunks.add(current)
+
+        for (chunk in chunks) {
+            val formattedText = chunk.joinToString("\n\n") { (idx, txt) -> "[$idx] $txt" }
+            val prompt = buildString {
+                append("Книга: «$bookTitle»\n")
+                append("Глава ${chapterIndex + 1}: «$chapterTitle»\n\n")
+                append("Доступные голоса оператора ${ttsProvider.shortName}:\n$voiceCatalogText\n\n")
+                append("Уже известные роли книги (переиспользуй их id, если говорит тот же персонаж):\n")
+                append(mergedRoles.values.joinToString("\n") { "- ${it.id} | ${it.name} (${it.genderAgeHint}) -> ${it.voiceId}" })
+                append("\n\nЗадача:\n")
+                append("1. Найди всех персонажей, произносящих прямую речь в этом фрагменте (например: «бабушка», «дедушка», «ребёнок», имена героев). Для авторского текста всегда используй id=\"narrator\".\n")
+                append("2. Для каждой новой роли придумай короткий латинский id (snake_case), понятное русское имя, краткое описание возраста/пола/характера (genderAgeHint), подходящий voiceId из списка выше и короткую русскую инструкцию актёру озвучки (styleInstruction), например: «Тёплый, неторопливый голос доброй пожилой бабушки».\n")
+                append("3. Разбей КАЖДЫЙ абзац на последовательные сегменты (segments) так, чтобы прямая речь персонажа шла с его roleId, а слова автора — с \"narrator\". Ни одно слово исходного текста не должно пропасть или исказиться.\n")
+                append("4. Сохраняй точный paragraphIndex из квадратных скобок [N].\n\n")
+                append("Текст:\n$formattedText")
+            }
+
+            val raw = generateStructuredJson(
+                cfg = cfg,
+                prompt = prompt,
+                schema = fullSchema,
+                systemInstruction = "Ты режиссёр дубляжа аудиокниг. Возвращай строго валидный JSON по схеме. Никогда не теряй реплики и слова автора."
+            )
+            val json = JSONObject(stripCodeFences(raw))
+            val rolesArr = json.optJSONArray("roles") ?: JSONArray()
+            val allowedIds = availableVoices.map { it.id }.toSet()
+
+            for (i in 0 until rolesArr.length()) {
+                val r = rolesArr.optJSONObject(i) ?: continue
+                val rawId = r.optString("id").trim().lowercase().replace(Regex("[^a-z0-9_]+"), "_")
+                if (rawId.isBlank() || rawId in mergedRoles) continue
+                val rawVoice = r.optString("voiceId").trim()
+                val safeVoice = when {
+                    allowedIds.isEmpty() -> rawVoice.ifBlank { defaultVoice.ifBlank { ttsProvider.defaultVoice } }
+                    rawVoice in allowedIds -> rawVoice
+                    else -> pickVoiceFallback(r.optString("genderAgeHint"), availableVoices, mergedRoles.size)
+                }
+                mergedRoles[rawId] = VoiceRoleProfile(
+                    id = rawId,
+                    name = r.optString("name").trim().ifBlank { rawId },
+                    genderAgeHint = r.optString("genderAgeHint").trim(),
+                    voiceId = safeVoice,
+                    styleInstruction = r.optString("styleInstruction").trim(),
+                    lineCount = 0,
+                    isNarrator = rawId == NARRATOR_ROLE_ID
+                )
+            }
+
+            val segArr = json.optJSONArray("segments") ?: JSONArray()
+            val coveredParagraphs = mutableSetOf<Int>()
+            val chunkParagraphMap = chunk.toMap()
+
+            for (j in 0 until segArr.length()) {
+                val seg = segArr.optJSONObject(j) ?: continue
+                val pIdx = seg.optInt("paragraphIndex", chunk.first().first)
+                val segText = seg.optString("text").trim()
+                if (segText.isEmpty()) continue
+                val rId = seg.optString("roleId").trim().lowercase().replace(Regex("[^a-z0-9_]+"), "_")
+                val resolvedRole = mergedRoles[rId] ?: mergedRoles[NARRATOR_ROLE_ID]!!
+                coveredParagraphs.add(pIdx)
+                allSegments.add(
+                    ChapterVoiceSegment(
+                        paragraphIndex = pIdx,
+                        roleId = resolvedRole.id,
+                        roleName = resolvedRole.name,
+                        text = segText
+                    )
+                )
+            }
+
+            // Guarantee no paragraph is ever lost if the model skipped an index
+            for ((pIdx, text) in chunk) {
+                if (pIdx !in coveredParagraphs && text.isNotBlank()) {
+                    val narrator = mergedRoles[NARRATOR_ROLE_ID]!!
+                    allSegments.add(
+                        ChapterVoiceSegment(
+                            paragraphIndex = pIdx,
+                            roleId = narrator.id,
+                            roleName = narrator.name,
+                            text = chunkParagraphMap[pIdx] ?: text
+                        )
+                    )
+                }
+            }
+        }
+
+        val orderedSegments = allSegments.sortedBy { it.paragraphIndex }
+        val counts = orderedSegments.groupingBy { it.roleId }.eachCount()
+        val finalRoles = mergedRoles.values.map { role ->
+            role.copy(lineCount = counts[role.id] ?: 0)
+        }.sortedWith(compareByDescending<VoiceRoleProfile> { it.isNarrator }.thenByDescending { it.lineCount })
+
+        finalRoles to ChapterCastScript(
+            chapterIndex = chapterIndex,
+            segments = orderedSegments,
+            analyzedAt = System.currentTimeMillis()
+        )
+    }
+
+    private fun pickVoiceFallback(
+        hint: String,
+        voices: List<GeminiVoiceOption>,
+        index: Int
+    ): String {
+        if (voices.isEmpty()) return ""
+        val lower = hint.lowercase()
+        val femaleHints = listOf("жен", "бабуш", "девуш", "мама", "девоч", "тетя", "старуш")
+        val maleHints = listOf("муж", "дедуш", "папа", "мальч", "старик", "дядя", "юнош")
+        val pool = when {
+            femaleHints.any { it in lower } -> voices.filter { "жен" in it.hint.lowercase() || "светл" in it.hint.lowercase() }
+            maleHints.any { it in lower } -> voices.filter { "муж" in it.hint.lowercase() || "низк" in it.hint.lowercase() }
+            else -> voices
+        }.ifEmpty { voices }
+        return pool[index % pool.size].id
     }
 
     // --- Shared HTTP JSON helpers ---

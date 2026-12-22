@@ -82,6 +82,8 @@ import com.example.data.normalizeOpenAiBaseUrl
 import com.example.ui.CloudAccountState
 import com.example.ui.theme.LiterataFontFamily
 import com.example.ui.theme.NightBg
+import com.example.engine.AudiobookLibraryStore
+import com.example.engine.GitHubUpdateManager
 import com.example.ui.theme.OledBg
 import com.example.ui.theme.PaperBg
 import com.example.ui.theme.SepiaBg
@@ -99,6 +101,8 @@ fun ProfileScreen(
     companionStore: BookCompanionStore? = null,
     aiRepository: AiAssistantRepository? = null,
     companionService: AiCompanionService? = null,
+    updateManager: GitHubUpdateManager? = null,
+    audiobookStore: AudiobookLibraryStore? = null,
     cloudAccount: CloudAccountState = CloudAccountState(),
     onGoogleSignIn: () -> Unit = {},
     onGoogleSignOut: () -> Unit = {},
@@ -109,6 +113,7 @@ fun ProfileScreen(
     val geminiConfig by geminiSettingsStore.config.collectAsState()
     val scope = rememberCoroutineScope()
     var ttsCacheBytes by remember { mutableStateOf(companionStore?.calculateTtsCacheBytes() ?: 0L) }
+    var audiobooksBytes by remember { mutableStateOf(audiobookStore?.getTotalAudioBytes() ?: 0L) }
 
     var apiKeyDraft by remember { mutableStateOf(geminiConfig.apiKey) }
     var baseUrlDraft by remember { mutableStateOf(geminiConfig.customBaseUrl) }
@@ -327,6 +332,14 @@ fun ProfileScreen(
                         )
                     }
                 }
+            }
+
+            // In-app GitHub Releases updater card
+            if (updateManager != null) {
+                AppUpdateCard(
+                    updateManager = updateManager,
+                    onShowMessage = { msg -> viewModel.showToast(msg) }
+                )
             }
 
             // Multi-provider AI API keys & models card
@@ -954,29 +967,47 @@ fun ProfileScreen(
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier.padding(18.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Локальное хранилище книг", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            text = "Книги: ${formatFileSize(storageBytes)} • аудио-кэш TTS: ${formatFileSize(ttsCacheBytes)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Локальное хранилище книг", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Книги: ${formatFileSize(storageBytes)} • аудио-кэш: ${formatFileSize(ttsCacheBytes)} • аудиоглавы: ${formatFileSize(audiobooksBytes)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                companionStore?.clearTtsCache()
+                                ttsCacheBytes = 0L
+                                viewModel.clearTempCache()
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Icon(Icons.Rounded.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Кэш")
+                        }
                     }
-                    OutlinedButton(
-                        onClick = {
-                            companionStore?.clearTtsCache()
-                            ttsCacheBytes = 0L
-                            viewModel.clearTempCache()
-                        },
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Icon(Icons.Rounded.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Кэш")
+                    if (audiobookStore != null && audiobooksBytes > 0L) {
+                        OutlinedButton(
+                            onClick = {
+                                audiobookStore.clearAllAudiobooks()
+                                audiobooksBytes = 0L
+                                viewModel.showToast("Все сохранённые аудиоглавы удалены.")
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("clear_all_audiobooks_button")
+                        ) {
+                            Text("Удалить сохранённые аудиоглавы (${formatFileSize(audiobooksBytes)})")
+                        }
                     }
                 }
             }
